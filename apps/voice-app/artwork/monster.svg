@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="5.2 5.2 89.6 89.6" role="img" aria-labelledby="title desc">
+  <title id="title">Monstro</title>
+  <desc id="desc">Ciclope de pelagem ameixa, dois chifres de marfim e pequenas presas, sobre um disco cor de pêssego.</desc>
+  <circle cx="50" cy="50" r="44.8" fill="#f5c6af"/>
+  <circle cx="36" cy="31" r="22" fill="#fff" opacity=".13"/>
+  <ellipse cx="50" cy="81" rx="23" ry="4" fill="#723b53" opacity=".16"/>
+  <g stroke="#573849" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M24 47Q26 30 42 28L39 22L50 26Q52 21 60 20L58 27Q74 30 76 47L80 55L75 54L76 62L70 60Q69 75 53 80L55 75L46 80L47 76Q33 74 30 61L23 63L25 55L20 56Z" fill="#925770"/>
+    <path d="M35 35Q23 35 22 16Q16 22 18 33Q20 42 29 44Z" fill="#fff0c7"/>
+    <path d="M65 35Q76 34 78 16Q84 23 82 32Q80 41 71 44Z" fill="#fff0c7"/>
+    <path d="M21 34L27 31M73 31L79 34" fill="none" stroke="#bd8b73" stroke-width="1.6"/>
+    <path d="M34 46Q39 35 50 35Q61 35 67 44Q62 54 52 55Q39 55 34 46Z" fill="#fff3ce"/>
+    <ellipse cx="51" cy="45" rx="5.5" ry="7" fill="#547d7b" stroke-width="1.6"/>
+    <ellipse cx="51" cy="45" rx="2.2" ry="4.2" fill="#342e3e" stroke="none"/>
+    <circle cx="53" cy="42.5" r="1.6" fill="#fffdf2" stroke="none"/>
+    <path d="M32 38Q38 34 42 33M59 33L66 36" fill="none" stroke-width="2.7"/>
+    <path d="M32 59Q38 56 45 58Q56 61 68 55Q68 69 57 71Q41 74 32 63Z" fill="#573849"/>
+    <path d="M35 59L42 58L39 66Z M59 59L65 57L62 65Z" fill="#fff0c7" stroke-width="1.3"/>
+    <path d="M47 68Q54 64 59 67Q54 71 47 68Z" fill="#dc9292" stroke="none"/>
+    <path d="M28 50L31 48M69 49L72 46" fill="none" stroke="#c68c98" stroke-width="2"/>
+  </g>
+  <path d="M19 61Q19.6 64 23 65Q19.6 65.6 19 69Q18.4 65.6 15 65Q18.4 64 19 61Z" fill="#fff4d8"/>
+  <circle cx="81" cy="59" r="1.8" fill="#de9f91"/>
+</svg>
