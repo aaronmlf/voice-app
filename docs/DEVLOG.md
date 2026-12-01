@@ -760,3 +760,11 @@ Em 12 eventos por perfil, o atraso por software no p95 foi de 13 ms no
 básico, 100 ms com pitch, 100 ms com mistura, 19 ms no vocoder, 29 ms no
 granular estilizado e 33,45 ms no granular natural. A meta de 80 ms para pitch
 e a validação física e prolongada seguem abertas.
+
+## 2026-12-01 — Retratos de Monstro e Locução
+
+A interface inclui retratos para as duas vozes embutidas. As miniaturas de
+256 × 256 são geradas a partir dos SVGs em `apps/voice-app/artwork/` e
+carregadas pelo mesmo caminho usado pelo catálogo. Os testes verificam os
+dois desenhos, a dimensão das miniaturas e a prioridade da imagem pessoal.
+O catálogo distribuído continua com 12 vozes embutidas e 18 receitas.

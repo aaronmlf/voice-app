@@ -1,4 +1,12 @@
-# Voice App windows-v0.1.0-alpha.5 — Windows experimental
+# Voice App windows-v0.1.0-alpha.6 — Windows experimental
+
+**Monster** and **Broadcast** (Monstro and Locução) have new default portraits.
+Existing personal pictures keep their place. Choose **Imagem → Restaurar imagem
+padrão** on either voice to bring back its bundled portrait. Both thumbnails are
+embedded in the GUI for offline use.
+
+This build also includes the shared Soundboard panel-switching, mute and WAV
+recording fixes previously shipped in the Linux alpha.6 release.
 
 This Windows x64 preview includes the bundled SQLite 3.54.1 security update
 from [issue #7](https://github.com/aaronmlf/voice-app/issues/7), addressing

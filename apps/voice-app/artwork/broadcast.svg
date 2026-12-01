@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="5.2 5.2 89.6 89.6" role="img" aria-labelledby="title desc">
+  <title id="title">Locução</title>
+  <desc id="desc">Locutora de fones azul-petróleo falando ao microfone dourado, sobre um disco azul-claro.</desc>
+  <circle cx="50" cy="50" r="44.8" fill="#c1dfee"/>
+  <circle cx="36" cy="31" r="22" fill="#fff" opacity=".18"/>
+  <ellipse cx="50" cy="81" rx="26" ry="4" fill="#355469" opacity=".13"/>
+  <g stroke="#304958" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M21 80Q22 71 28 68L36 64H50Q59 67 61 80Z" fill="#40838d"/>
+    <path d="M36 60V66Q39 73 44 73Q48 71 50 67L48 59Z" fill="#b9785e"/>
+    <path d="M31 36Q38 26 52 31Q60 34 60 45L65 51Q66 53 60 54Q59 65 49 65Q40 65 34 57L30 51Z" fill="#dba17d"/>
+    <path d="M25 49Q21 46 24 39Q21 34 27 30Q27 22 35 22Q41 16 48 20Q57 18 60 25Q66 28 62 35Q59 39 52 36Q47 34 46 31Q42 40 35 41L32 51Z" fill="#604451"/>
+    <path d="M27 46Q24 32 32 25Q39 18 48 20" fill="none" stroke-width="4.2"/>
+    <path d="M27 43Q26 31 34 25Q40 20 46 21" fill="none" stroke="#84b9bd" stroke-width="1.9"/>
+    <rect x="24" y="41" width="12" height="17" rx="5" fill="#397882"/>
+    <path d="M28 46V52" fill="none" stroke="#afdad4"/>
+    <path d="M50 42Q53 40 56 42" fill="none" stroke-width="1.8"/>
+    <circle cx="54" cy="46" r="1.5" fill="#304958" stroke="none"/>
+    <path d="M51 56Q55 57 59 55Q58 61 55 61Q52 61 51 56Z" fill="#834c54" stroke-width="1.3"/>
+    <path d="M75 49V74L69 80H79" fill="none" stroke-width="3"/>
+    <g transform="rotate(23 72 52)">
+      <rect x="67" y="40" width="10" height="23" rx="5" fill="#e3ad62"/>
+      <path d="M68 46H73M68 50H73" fill="none" stroke-width="1.7"/>
+      <path d="M65 53V56Q65 65 72 65Q79 65 79 56V53" fill="none" stroke-width="2"/>
+    </g>
+  </g>
+  <path d="M75 22Q75.6 25 79 26Q75.6 26.6 75 30Q74.4 26.6 71 26Q74.4 25.6 75 22Z" fill="#fff4d8"/>
+  <circle cx="18" cy="61" r="1.6" fill="#8fb9cc"/>
+</svg>

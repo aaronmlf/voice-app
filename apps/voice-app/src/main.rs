@@ -108,9 +108,12 @@ struct PresetImageReply {
 /// Decode managed and catalog thumbnails on the command worker rather than a UI frame.
 fn read_preset_thumbnail(id: &str, value: &Value) -> Result<Option<egui::ColorImage>> {
     let Some(image) = serde_json::from_value::<Option<PresetImage>>(value.clone())? else {
-        return catalog_thumbnail(id)
-            .map(decode_preset_thumbnail)
-            .transpose();
+        let default = match id {
+            "builtin.broadcast" => Some(include_bytes!("../artwork/broadcast.png").as_slice()),
+            "builtin.monster" => Some(include_bytes!("../artwork/monster.png").as_slice()),
+            _ => catalog_thumbnail(id),
+        };
+        return default.map(decode_preset_thumbnail).transpose();
     };
     let mut bytes = Vec::new();
     File::open(&image.path)?
@@ -147,12 +150,34 @@ mod preset_thumbnail_tests {
 
     #[test]
     fn catalog_portraits_decode_and_builtin_voices_can_use_the_vector_default() -> Result<()> {
-        let catalog = read_preset_thumbnail("custom.fiction.espectro", &Value::Null)?
-            .context("missing catalog portrait")?;
-        assert_eq!(catalog.size, [256, 256]);
-        assert!(catalog.pixels.iter().any(|pixel| pixel.a() != 0));
+        for id in [
+            "custom.fiction.espectro",
+            "builtin.monster",
+            "builtin.broadcast",
+        ] {
+            let portrait = read_preset_thumbnail(id, &Value::Null)?
+                .with_context(|| format!("missing portrait for {id}"))?;
+            assert_eq!(portrait.size, [256, 256]);
+            assert!(portrait.pixels.iter().any(|pixel| pixel.a() != 0));
+        }
         assert!(read_preset_thumbnail("builtin.clean", &Value::Null)?.is_none());
         assert!(read_preset_thumbnail("custom.unknown", &Value::Null)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn personal_image_overrides_the_builtin_portrait() -> Result<()> {
+        let id = "builtin.broadcast";
+        let default = read_preset_thumbnail(id, &Value::Null)?.context("missing broadcast")?;
+        let monster =
+            read_preset_thumbnail("builtin.monster", &Value::Null)?.context("missing monster")?;
+        let personal_image = serde_json::json!({
+            "preset_id": id,
+            "path": PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("artwork/monster.png")
+        });
+        let chosen = read_preset_thumbnail(id, &personal_image)?.context("missing override")?;
+        assert!(chosen.pixels == monster.pixels);
+        assert!(chosen.pixels != default.pixels);
         Ok(())
     }
 }
