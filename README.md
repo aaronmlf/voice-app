@@ -5,10 +5,9 @@ laboratório de efeitos, gravação e replay. Envia voz processada e soundboard 
 aplicativos pelo PipeWire no Linux e, experimentalmente, pelo VB-CABLE no Windows.
 Este é um projeto independente, sem vínculo com o Voicemod.
 
-| Pré-release experimental | Baixar | Requisitos |
-|---|---|---|
-| [Linux alpha.3](https://github.com/aaronmlf/voice-app/releases/tag/v0.1.0-alpha.3) | [Pacote .tar.gz](https://github.com/aaronmlf/voice-app/releases/download/v0.1.0-alpha.3/voice-app-0.1.0-x86_64-unknown-linux-gnu.tar.gz) · [SHA-256](https://github.com/aaronmlf/voice-app/releases/download/v0.1.0-alpha.3/SHA256SUMS.txt) | Linux x86_64, PipeWire e bibliotecas gráficas nativas |
-| [Windows alpha.3](https://github.com/aaronmlf/voice-app/releases/tag/windows-v0.1.0-alpha.3) | [Pacote .zip](https://github.com/aaronmlf/voice-app/releases/download/windows-v0.1.0-alpha.3/voice-app-0.1.0-x86_64-pc-windows-msvc.zip) · [SHA-256](https://github.com/aaronmlf/voice-app/releases/download/windows-v0.1.0-alpha.3/SHA256SUMS.txt) | Alvo Windows 10/11 x64; VB-CABLE separado para enviar áudio a outros apps |
+O [README da `main`](https://github.com/aaronmlf/voice-app/blob/main/README.md#voice-app) reúne os
+pacotes experimentais de Linux x86_64 (`.tar.gz`) e Windows x64 (`.zip`), os requisitos de cada
+plataforma e os arquivos `SHA256SUMS.txt` para verificar os pacotes.
 
 [Todas as releases](https://github.com/aaronmlf/voice-app/releases) ·
 [Funcionalidades e testes](docs/FEATURES.md) · [Contribuir](CONTRIBUTING.md) ·
