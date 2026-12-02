@@ -57,6 +57,9 @@ pub struct AudioHandle {
 impl AudioHandle {
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
+        self.shared
+            .soundboard_mutes_mic
+            .store(false, Ordering::Relaxed);
         self.shared.metrics.active.store(false, Ordering::Release);
         self.shared
             .metrics
@@ -549,6 +552,7 @@ fn virtual_native_config(device: &Device, input: bool, quantum: u32) -> Result<S
 
 fn fail_audio(running: &AtomicBool, shared: &AudioShared) {
     running.store(false, Ordering::Release);
+    shared.soundboard_mutes_mic.store(false, Ordering::Relaxed);
     shared.metrics.active.store(false, Ordering::Release);
     shared
         .metrics
@@ -640,6 +644,7 @@ pub fn start(config: AudioConfig, shared: Arc<AudioShared>) -> Result<AudioHandl
         .map(|device| virtual_native_config(device, false, config.quantum))
         .transpose()?;
     let channels = usize::from(input_config.channels);
+    shared.soundboard_mutes_mic.store(false, Ordering::Relaxed);
     shared.metrics.active.store(false, Ordering::Release);
     shared
         .metrics

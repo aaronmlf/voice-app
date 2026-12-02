@@ -55,7 +55,9 @@ impl InputCapture {
         for block in samples.chunks(MAX_BLOCK * channels) {
             let frames = block.len() / channels;
             let mono = &mut self.scratch[..frames];
-            if self.shared.muted.load(Ordering::Relaxed) {
+            if self.shared.muted.load(Ordering::Relaxed)
+                || self.shared.soundboard_mutes_mic.load(Ordering::Relaxed)
+            {
                 // Keep the capture clock running without queueing speech from the mute period.
                 mono.fill(0.);
             } else {
@@ -98,6 +100,7 @@ pub(crate) struct VoiceOutput {
     batches: CallbackBatches,
     dsp: voice_dsp::Processor,
     voice: Box<[f32]>,
+    mute_mic: Box<[bool]>,
     scratch: Box<[f32]>,
     listening: Box<[f32]>,
     // When present, this processor is clocked by the owned virtual render endpoint.
@@ -118,6 +121,7 @@ impl VoiceOutput {
             input_clock,
             batches,
             dsp: voice_dsp::Processor::new(rate),
+            mute_mic: vec![false; MAX_BLOCK].into_boxed_slice(),
             voice: vec![0.; MAX_BLOCK].into_boxed_slice(),
             scratch: vec![0.; MAX_BLOCK].into_boxed_slice(),
             listening: vec![0.; MAX_BLOCK].into_boxed_slice(),
@@ -175,6 +179,9 @@ impl VoiceOutput {
     pub(crate) fn render_if_running(&mut self, stereo: &mut [f32], running: &AtomicBool) {
         if !running.load(Ordering::Acquire) {
             stereo.fill(0.);
+            self.shared
+                .soundboard_mutes_mic
+                .store(false, Ordering::Relaxed);
             self.shared.metrics.output_peak.store(0, Ordering::Relaxed);
             return;
         }
@@ -182,6 +189,9 @@ impl VoiceOutput {
         // An error on the capture thread can arrive while this callback is processing.
         if !running.load(Ordering::Acquire) {
             stereo.fill(0.);
+            self.shared
+                .soundboard_mutes_mic
+                .store(false, Ordering::Relaxed);
             self.shared.metrics.output_peak.store(0, Ordering::Relaxed);
             self.shared
                 .metrics
@@ -220,11 +230,29 @@ impl VoiceOutput {
             .metrics
             .input_priming_frames
             .fetch_add(input.priming_frames as u64, Ordering::Relaxed);
+        if self
+            .shared
+            .soundboard
+            .pop_with_mute(&mut self.scratch[..frames], &mut self.mute_mic[..frames])
+            < frames
+            && self.shared.soundboard_active.load(Ordering::Relaxed)
+        {
+            self.shared
+                .metrics
+                .soundboard_underruns
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let mut invalid = input.non_finite_samples;
-        for sample in &mut self.voice[..frames] {
+        for (sample, &gate) in self.voice[..frames]
+            .iter_mut()
+            .zip(&self.mute_mic[..frames])
+        {
             if !sample.is_finite() {
                 *sample = 0.;
                 invalid += 1;
+            } else if gate {
+                // Keep speech under the clip out of stateful effects.
+                *sample = 0.;
             }
         }
         let settings = self.shared.dsp.load();
@@ -249,21 +277,23 @@ impl VoiceOutput {
         if muted || self.shared.muted.load(Ordering::Relaxed) {
             self.voice[..frames].fill(0.);
         }
-        self.scratch[..frames].fill(0.);
-        if self.shared.soundboard.pop(&mut self.scratch[..frames]) < frames
-            && self.shared.soundboard_active.load(Ordering::Relaxed)
-        {
-            self.shared
-                .metrics
-                .soundboard_underruns
-                .fetch_add(1, Ordering::Relaxed);
-        }
+        // Apply the gate again after DSP so delayed speech cannot bleed into the clip.
         let soundboard_gain = finite_gain(self.shared.soundboard_gain.load(Ordering::Relaxed));
         let mut peak = 0.0_f32;
-        for (voice, sound) in self.voice[..frames].iter_mut().zip(&self.scratch[..frames]) {
+        for ((voice, sound), &gate) in self.voice[..frames]
+            .iter_mut()
+            .zip(&self.scratch[..frames])
+            .zip(&self.mute_mic[..frames])
+        {
+            if gate {
+                *voice = 0.;
+            }
             *voice = finite_sample(*voice + sound * soundboard_gain, &mut invalid);
             peak = peak.max(voice.abs());
         }
+        self.shared
+            .soundboard_mutes_mic
+            .store(self.mute_mic[frames - 1], Ordering::Relaxed);
         self.shared
             .metrics
             .output_peak
@@ -640,6 +670,30 @@ mod tests {
     }
 
     #[test]
+    fn clip_gate_keeps_the_cable_and_preview_separate_and_respects_manual_mute() {
+        let (shared, input, mut output, mut monitor) = publishing();
+        let live = AtomicBool::new(true);
+        let mut cable = [0.; 4];
+        let mut headphones = [0.; 4];
+        input.push(&[0.5; 4]);
+        shared.preview.push(&[0.125; 2]);
+        shared
+            .soundboard
+            .push_with_mute(&[0., 0.25], &[false, true]);
+        output.render_if_running(&mut cable, &live);
+        monitor.render_if_running(&mut headphones, &live);
+        assert_eq!(cable, [0.5, 0.5, 0.25, 0.25]);
+        assert_eq!(headphones, [0.125; 4]);
+        assert!(shared.soundboard_mutes_mic.load(Ordering::Relaxed));
+        shared.muted.store(true, Ordering::Relaxed);
+        shared.soundboard.push(&[0.25]);
+        output.render_if_running(&mut cable, &live);
+        assert_eq!(cable, [0.25, 0.25, 0., 0.]);
+        assert!(!shared.soundboard_mutes_mic.load(Ordering::Relaxed));
+        assert!(shared.muted.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn virtual_muted_voice_keeps_soundboard_and_failure_silences_all_routes() {
         let (shared, input, mut output, mut monitor) = publishing();
         shared.muted.store(true, Ordering::Relaxed);
@@ -660,6 +714,29 @@ mod tests {
         assert_eq!(input.len(), 1);
         assert_eq!(shared.soundboard.len(), 1);
         assert_eq!(monitor.queue.len(), 1);
+    }
+
+    #[test]
+    fn clip_muted_capture_stays_silent_when_drained_after_the_clip() {
+        let (shared, input, mut output, _) = publishing();
+        let mut capture = InputCapture::new(shared.clone(), input.clone(), output.batches.clone());
+        let mut cable = [0.; 8];
+        shared.soundboard.push_with_mute(&[0.25; 2], &[true; 2]);
+        output.render(&mut cable[..4]);
+        assert_eq!(cable[..4], [0.25; 4]);
+
+        // An empty callback hasn't consumed a new mute marker.
+        output.render(&mut []);
+        assert!(shared.soundboard_mutes_mic.load(Ordering::Relaxed));
+        capture.process(&[0.75; 4], 1);
+        assert_eq!(input.len(), 4);
+        output.render(&mut cable[..4]);
+        assert_eq!(cable[..4], [0.; 4]);
+        assert!(!shared.soundboard_mutes_mic.load(Ordering::Relaxed));
+
+        capture.process(&[0.375; 2], 1);
+        output.render(&mut cable);
+        assert_eq!(cable, [0., 0., 0., 0., 0.375, 0.375, 0.375, 0.375]);
     }
 
     #[test]

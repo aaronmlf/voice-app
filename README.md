@@ -54,17 +54,28 @@ continua até `shutdown` ou Ctrl+C.
 
 ### Atalhos globais no KDE/Wayland
 
-Abra o Voice App pelo menu do KDE e vá a **Configurações → Atalhos globais**.
-Escolha uma voz e um som do Soundboard, depois clique em **Ativar atalhos**.
-No KDE, atribua uma combinação para cada ação que deseja usar. Para revisar
-as combinações, procure **Voice App** em **Configurações do Sistema → Atalhos**.
+Abra **Opções** no cartão de uma voz ou **⋮** no cartão de um som e escolha
+**Adicionar atalho individual**. Em **Configurações → Atalhos globais**, clique
+em **Ativar atalhos** e atribua uma combinação no diálogo do KDE. O Voice App
+guarda a associação com a voz ou clipe. Você pode editar a combinação em
+**Configurações do Sistema → Atalhos → Voice App**.
 
-Com o Voice App minimizado, os atalhos selecionam a voz escolhida, tocam o
-som escolhido uma vez na saída de chamada, param todos os sons ou alternam
-o mute do microfone. O Soundboard continua disponível enquanto o microfone
-está silenciado. Deixe o áudio conectado para usar o Soundboard. O Voice App
-guarda as escolhas na biblioteca local, e o KDE guarda as combinações.
-**Desativar atalhos** encerra a sessão de atalhos.
+Os atalhos funcionam com a janela minimizada. Por padrão, um toque seleciona
+a voz ou inicia o som. Abra o mesmo menu para escolher outro comportamento.
+
+- **Segurar para usar esta voz** ativa a voz enquanto a tecla está pressionada.
+  Soltar restaura a voz anterior. Se você trocar de voz ou editar seus efeitos
+  durante a pressão, a escolha manual prevalece.
+- **Segurar para repetir** repete o som enquanto você segura a tecla individual.
+  Soltar encerra aquela reprodução. Uma cópia do mesmo clipe iniciada por outro
+  controle pode continuar tocando.
+- **Tocar / pausar** faz o cartão e o atalho alternarem entre iniciar, pausar e
+  retomar o som do mesmo ponto. O cartão também funciona sem tecla atribuída.
+  **Parar todos os sons** descarta as posições pausadas.
+
+Os atalhos gerais para voz, som escolhido, parada e mute continuam disponíveis.
+Conecte o áudio para usar o Soundboard. **Desativar atalhos** encerra a sessão
+de atalhos.
 
 Em **Configurações**, use **Recolher na bandeja** para fechar a janela
 mantendo o áudio e os atalhos ativos. Clique no ícone do Voice App para
@@ -96,6 +107,25 @@ Essa frente foi cancelada e o [PR #5](https://github.com/aaronmlf/voice-app/pull
 Uma rodada anterior em VM registrou tons e fala sintética no Audacity via VB-CABLE.
 O percurso da release com microfone físico, efeitos e soundboard nos aplicativos de
 destino ainda precisa de validação. Veja o [guia e as verificações pendentes](docs/WINDOWS.md).
+
+## Controles por clipe no Soundboard
+
+Abra **⋮** no cartão do som. As duas opções começam desmarcadas e ficam
+salvas na biblioteca local, no Linux e no Windows.
+
+- **Silenciar microfone durante o som** mantém a voz silenciada enquanto
+  algum clipe marcado toca na chamada. Ao pausar, parar ou terminar o último,
+  volta a valer sua escolha de mute manual, inclusive se você a alterou
+  durante a reprodução.
+- **Parar os outros sons** encerra os outros clipes ativos da chamada ao
+  iniciar ou retomar o som marcado. Vale para todos os painéis e preserva as
+  posições dos clipes que já estavam pausados.
+
+A pré-escuta continua nos fones durante a troca. Escolher **Pré-escutar nos
+fones** também preserva a voz e os sons em andamento na chamada. No
+KDE/Wayland, as preferências do clipe se aplicam tanto ao botão quanto ao
+atalho. Os modos de tecla e o controle **Tocar / pausar** no cartão são
+recursos da interface Linux.
 
 ## Capturar áudio do desktop
 

@@ -125,10 +125,15 @@ mod native {
         frame: usize,
     }
 
-    fn push_wave(queue: &SampleQueue, wave: &[f32], offset: usize, frames: usize) -> bool {
+    fn push_wave(
+        push: impl Fn(&[f32]) -> usize,
+        wave: &[f32],
+        offset: usize,
+        frames: usize,
+    ) -> bool {
         let first = frames.min(wave.len() - offset);
-        queue.push(&wave[offset..offset + first]) == first
-            && (first == frames || queue.push(&wave[..frames - first]) == frames - first)
+        push(&wave[offset..offset + first]) == first
+            && (first == frames || push(&wave[..frames - first]) == frames - first)
     }
 
     impl SyntheticPublisher {
@@ -150,16 +155,26 @@ mod native {
             for output in stereo.chunks_mut(MAX_BLOCK * 2) {
                 let frames = output.len() / 2;
                 let offset = self.frame % RATE;
-                let code = if !push_wave(&self.input, &self.waves.voice, offset, frames) {
+                let code = if !push_wave(
+                    |pcm| self.input.push(pcm),
+                    &self.waves.voice,
+                    offset,
+                    frames,
+                ) {
                     1
                 } else if !push_wave(
-                    &self.shared.soundboard,
+                    |pcm| self.shared.soundboard.push(pcm),
                     &self.waves.soundboard,
                     offset,
                     frames,
                 ) {
                     2
-                } else if !push_wave(&self.shared.preview, &self.waves.preview, offset, frames) {
+                } else if !push_wave(
+                    |pcm| self.shared.preview.push(pcm),
+                    &self.waves.preview,
+                    offset,
+                    frames,
+                ) {
                     3
                 } else {
                     0

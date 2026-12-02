@@ -1,15 +1,16 @@
 use crate::client::{read_local_frame, write_local_frame};
 use crate::platform::{LocalListener, private_create_new, private_directory};
-use crate::protocol::{Command, Request, Response};
-use anyhow::{Context, Result, anyhow, bail};
+use crate::protocol::{Command, MAX_VOICE_HOLDS, Request, Response};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 #[cfg(test)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, Mutex, Weak,
     atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
@@ -19,7 +20,9 @@ use voice_core::{
     AudioConfig, AudioShared, DesktopShared, DspSettings, FORMAT_VERSION, RecordingSource,
     SAMPLE_RATE, SampleQueue, VirtualMicrophoneStatus,
 };
-use voice_library::{Library, Mixer, Preset, ReplayBuffer};
+use voice_library::{
+    ClipAudio, Library, MAX_PLAYING_CLIPS, Mixer, Preset, ReplayBuffer, SoundPlaybackState,
+};
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -99,20 +102,7 @@ fn stable_audio_preferences(config: &AudioConfig, resolved: &AudioConfig) -> Aud
 }
 
 enum WorkerCommand {
-    Play {
-        id: String,
-        pcm: Arc<Vec<f32>>,
-        gain: f32,
-        looped: bool,
-        overlap: bool,
-        preview: bool,
-        reply: mpsc::Sender<Result<()>>,
-    },
-    StopAll,
-    StopClip {
-        id: String,
-        reply: mpsc::Sender<Result<()>>,
-    },
+    Playback(PlaybackCommand),
     /// Sent only after the previous backend has stopped producing recorded samples.
     /// The worker is the sole recording queue consumer and acknowledges the reset.
     Reset {
@@ -150,6 +140,7 @@ struct Worker {
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
     playing: Arc<AtomicUsize>,
+    sound_playback: PlaybackStates,
     recording: Arc<AtomicBool>,
     recording_source: Arc<AtomicUsize>,
     replay_samples: [Arc<AtomicUsize>; 2],
@@ -341,12 +332,36 @@ fn publish_playback_activity(shared: &AudioShared, mix: &Mixer, preview: &Mixer)
 enum PlaybackCommand {
     Play {
         id: String,
-        pcm: Arc<Vec<f32>>,
+        pcm: Arc<ClipAudio>,
         gain: f32,
         looped: bool,
         overlap: bool,
         preview: bool,
         reply: mpsc::Sender<Result<()>>,
+    },
+    ToggleSoundPause {
+        id: String,
+        looped: bool,
+        pcm: Option<Arc<ClipAudio>>,
+        reply: mpsc::Sender<Result<Option<SoundPlaybackState>>>,
+    },
+    StopPausableSound {
+        id: String,
+        reply: mpsc::Sender<Result<()>>,
+    },
+    BeginSoundHold {
+        id: String,
+        token: String,
+        pcm: Arc<ClipAudio>,
+        reply: mpsc::Sender<Result<()>>,
+    },
+    EndSoundHold {
+        token: String,
+        reply: mpsc::Sender<Result<bool>>,
+    },
+    RenewSoundHolds {
+        tokens: Vec<String>,
+        reply: mpsc::Sender<Result<usize>>,
     },
     StopAll {
         reply: mpsc::Sender<Result<()>>,
@@ -357,6 +372,153 @@ enum PlaybackCommand {
     },
 }
 
+/// Worker-owned mixers and the bounded snapshot exposed to control clients.
+struct Playback {
+    mix: Mixer,
+    preview: Mixer,
+    playing: Arc<AtomicUsize>,
+    states: PlaybackStates,
+}
+type PlaybackStates = Arc<Mutex<BTreeMap<String, SoundPlaybackState>>>;
+
+impl Playback {
+    fn new(playing: Arc<AtomicUsize>, states: PlaybackStates) -> Self {
+        Self {
+            mix: Mixer::new(),
+            preview: Mixer::preview(),
+            playing,
+            states,
+        }
+    }
+    fn publish(&mut self, shared: &AudioShared) {
+        publish_playback_activity(shared, &self.mix, &self.preview);
+        self.playing.store(
+            self.mix.active_count() + self.preview.active_count(),
+            Ordering::Relaxed,
+        );
+        if self.mix.take_pausable_changed() {
+            let states = self
+                .mix
+                .pausable_states()
+                .map(|(id, state)| (id.to_owned(), state))
+                .collect();
+            *self.states.lock().unwrap_or_else(|e| e.into_inner()) = states;
+        }
+    }
+    fn clear(&mut self, shared: &AudioShared) {
+        self.mix.stop_all();
+        self.preview.stop_all();
+        self.publish(shared);
+    }
+    fn command(&mut self, shared: &AudioShared, command: PlaybackCommand) {
+        match command {
+            PlaybackCommand::Play {
+                id,
+                pcm,
+                gain,
+                looped,
+                overlap,
+                preview: is_preview,
+                reply,
+            } => {
+                let result = if shared.metrics.active.load(Ordering::Relaxed) {
+                    let target = if is_preview {
+                        &mut self.preview
+                    } else {
+                        &mut self.mix
+                    };
+                    target.play(&id, pcm, gain, looped, overlap)
+                } else {
+                    Err(anyhow!("start audio before playing sounds"))
+                };
+                self.publish(shared);
+                let _ = reply.send(result);
+            }
+            PlaybackCommand::ToggleSoundPause {
+                id,
+                looped,
+                pcm,
+                reply,
+            } => {
+                let result = if shared.metrics.active.load(Ordering::Relaxed) {
+                    self.mix.toggle_pausable(&id, looped, pcm)
+                } else {
+                    Err(anyhow!("start audio before playing sounds"))
+                };
+                self.publish(shared);
+                let _ = reply.send(result);
+            }
+            PlaybackCommand::StopPausableSound { id, reply } => {
+                self.mix.stop_pausable(&id);
+                self.publish(shared);
+                let _ = reply.send(Ok(()));
+            }
+            PlaybackCommand::BeginSoundHold {
+                id,
+                token,
+                pcm,
+                reply,
+            } => {
+                let now = Instant::now();
+                self.mix.expire_held(now);
+                let result = if shared.metrics.active.load(Ordering::Relaxed) {
+                    self.mix.play_held(&id, &token, pcm, now + HOLD_TIMEOUT)
+                } else {
+                    Err(anyhow!("start audio before playing sounds"))
+                };
+                self.publish(shared);
+                let _ = reply.send(result);
+            }
+            PlaybackCommand::EndSoundHold { token, reply } => {
+                let released = self.mix.stop_held(&token);
+                self.publish(shared);
+                let _ = reply.send(Ok(released));
+            }
+            PlaybackCommand::RenewSoundHolds { tokens, reply } => {
+                let now = Instant::now();
+                self.mix.expire_held(now);
+                let renewed = self.mix.renew_held(&tokens, now + HOLD_TIMEOUT);
+                self.publish(shared);
+                let _ = reply.send(Ok(renewed));
+            }
+            PlaybackCommand::StopAll { reply } => {
+                self.mix.stop_all();
+                self.preview.stop_all();
+                self.publish(shared);
+                let _ = reply.send(Ok(()));
+            }
+            PlaybackCommand::StopClip { id, reply } => {
+                self.mix.stop(&id);
+                self.preview.stop(&id);
+                self.publish(shared);
+                // Mixed PCM already queued can contain other sounds:
+                // retain that bounded prepared tail rather than interrupt
+                // unrelated clips or add a second queue consumer.
+                let _ = reply.send(Ok(()));
+            }
+        }
+    }
+    fn refill(&mut self, shared: &AudioShared, target: usize, block: &mut [f32; MIX_BLOCK_FRAMES]) {
+        if !shared.metrics.active.load(Ordering::Relaxed) {
+            self.clear(shared);
+            return;
+        }
+        self.mix.expire_held(Instant::now());
+        let mut mute_mask = [false; MIX_BLOCK_FRAMES];
+        while shared.soundboard.len() < target {
+            let frames = (target - shared.soundboard.len()).min(block.len());
+            let mute_frames = self.mix.process(&mut block[..frames]);
+            mute_mask[..mute_frames].fill(true);
+            mute_mask[mute_frames..frames].fill(false);
+            shared
+                .soundboard
+                .push_with_mute(&block[..frames], &mute_mask[..frames]);
+        }
+        fill_playback_queue(&mut self.preview, &shared.preview, target, block);
+        self.publish(shared);
+    }
+}
+
 /// Windows playback never waits for replay updates, recording writes or finalization.
 /// This thread alone owns both mixers and produces their prepared SPSC queues.
 struct PlaybackProducer {
@@ -365,12 +527,12 @@ struct PlaybackProducer {
     join: Option<JoinHandle<()>>,
 }
 impl PlaybackProducer {
-    fn spawn(shared: Arc<AudioShared>, playing: Arc<AtomicUsize>) -> Self {
+    fn spawn(shared: Arc<AudioShared>, playing: Arc<AtomicUsize>, states: PlaybackStates) -> Self {
         let (tx, rx) = mpsc::sync_channel(32);
         let stop = Arc::new(AtomicBool::new(false));
         let done = stop.clone();
         let join = thread::spawn(move || {
-            let (mut mix, mut preview) = (Mixer::new(), Mixer::new());
+            let mut playback = Playback::new(playing, states);
             let mut mixed = [0_f32; MIX_BLOCK_FRAMES];
             while !done.load(Ordering::Acquire) {
                 // New control traffic cannot postpone a refill indefinitely.
@@ -378,62 +540,18 @@ impl PlaybackProducer {
                     let Ok(command) = rx.try_recv() else {
                         break;
                     };
-                    let (reply, result) = match command {
-                        PlaybackCommand::Play {
-                            id,
-                            pcm,
-                            gain,
-                            looped,
-                            overlap,
-                            preview: is_preview,
-                            reply,
-                        } => {
-                            let mixer = if is_preview { &mut preview } else { &mut mix };
-                            (reply, mixer.play(&id, pcm, gain, looped, overlap))
-                        }
-                        PlaybackCommand::StopAll { reply } => {
-                            mix.stop_all();
-                            preview.stop_all();
-                            (reply, Ok(()))
-                        }
-                        PlaybackCommand::StopClip { id, reply } => {
-                            mix.stop(&id);
-                            preview.stop(&id);
-                            (reply, Ok(()))
-                        }
-                    };
-                    publish_playback_activity(&shared, &mix, &preview);
-                    playing.store(
-                        mix.active_count() + preview.active_count(),
-                        Ordering::Relaxed,
-                    );
-                    // Already prepared PCM is the same bounded Stop tail as before.
-                    // Never discard a queue from its producer.
-                    let _ = reply.send(result);
+                    playback.command(&shared, command);
                 }
-                if shared.metrics.active.load(Ordering::Relaxed) {
-                    let target = playback_queue_target(
-                        shared
-                            .metrics
-                            .render_callback_frames_max
-                            .load(Ordering::Relaxed),
-                    );
-                    fill_playback_queue(&mut mix, &shared.soundboard, target, &mut mixed);
-                    fill_playback_queue(&mut preview, &shared.preview, target, &mut mixed);
-                } else {
-                    mix.stop_all();
-                    preview.stop_all();
-                }
-                publish_playback_activity(&shared, &mix, &preview);
-                playing.store(
-                    mix.active_count() + preview.active_count(),
-                    Ordering::Relaxed,
+                let target = playback_queue_target(
+                    shared
+                        .metrics
+                        .render_callback_frames_max
+                        .load(Ordering::Relaxed),
                 );
+                playback.refill(&shared, target, &mut mixed);
                 thread::sleep(Duration::from_millis(5));
             }
-            playing.store(0, Ordering::Relaxed);
-            shared.soundboard_active.store(false, Ordering::Release);
-            shared.preview_active.store(false, Ordering::Release);
+            playback.clear(&shared);
         });
         Self {
             tx,
@@ -499,10 +617,12 @@ impl Worker {
             recording.clone(),
             error.clone(),
         );
-        let playback =
-            separate_playback.then(|| PlaybackProducer::spawn(shared.clone(), playing.clone()));
+        let sound_playback = PlaybackStates::default();
+        let states = sound_playback.clone();
+        let playback = separate_playback
+            .then(|| PlaybackProducer::spawn(shared.clone(), playing.clone(), states.clone()));
         let join = thread::spawn(move || {
-            let mut mixers = (!separate_playback).then(|| (Mixer::new(), Mixer::new()));
+            let mut mixers = (!separate_playback).then(|| Playback::new(voices, states));
             let mut captures = [
                 CaptureState::new(
                     RecordingSource::ProcessedVoice,
@@ -527,59 +647,18 @@ impl Worker {
                     captures[0].drain(&shared.recording);
                     captures[1].drain(&desktop.samples);
                     match command {
-                        WorkerCommand::Play {
-                            id,
-                            pcm,
-                            gain,
-                            looped,
-                            overlap,
-                            preview: is_preview,
-                            reply,
-                        } => {
-                            let (mix, preview) = mixers.as_mut().expect(
-                                "separate playback commands never enter the capture worker",
-                            );
-                            let result = if is_preview {
-                                preview.play(&id, pcm, gain, looped, overlap)
-                            } else {
-                                mix.play(&id, pcm, gain, looped, overlap)
-                            };
-                            publish_playback_activity(&shared, mix, preview);
-                            let _ = reply.send(result);
-                        }
-                        WorkerCommand::StopAll => {
-                            let (mix, preview) = mixers.as_mut().expect(
-                                "separate playback commands never enter the capture worker",
-                            );
-                            mix.stop_all();
-                            preview.stop_all();
-                            publish_playback_activity(&shared, mix, preview);
-                        }
-                        WorkerCommand::StopClip { id, reply } => {
-                            let (mix, preview) = mixers.as_mut().expect(
-                                "separate playback commands never enter the capture worker",
-                            );
-                            mix.stop(&id);
-                            preview.stop(&id);
-                            publish_playback_activity(&shared, mix, preview);
-                            voices.store(
-                                mix.active_count() + preview.active_count(),
-                                Ordering::Relaxed,
-                            );
-                            // Mixed PCM already queued can contain other sounds:
-                            // retain that bounded prepared tail rather than interrupt
-                            // unrelated clips or add a second queue consumer.
-                            let _ = reply.send(Ok(()));
+                        WorkerCommand::Playback(command) => {
+                            mixers
+                                .as_mut()
+                                .expect("Windows playback has its own producer")
+                                .command(&shared, command);
                         }
                         WorkerCommand::Reset {
                             clear_replay,
                             reply,
                         } => {
-                            if let Some((mix, preview)) = &mut mixers {
-                                mix.stop_all();
-                                preview.stop_all();
-                                publish_playback_activity(&shared, mix, preview);
-                                voices.store(0, Ordering::Relaxed);
+                            if let Some(mixers) = &mut mixers {
+                                mixers.clear(&shared);
                             }
                             let capture = &mut captures[0];
                             let result = capture.finish(false).map(|_| ());
@@ -659,26 +738,8 @@ impl Worker {
                 }
                 // Linux keeps its original combined worker and 20-ms fill algorithm.
                 // Windows queues/activity belong exclusively to PlaybackProducer.
-                if let Some((mix, preview)) = &mut mixers {
-                    if shared.metrics.active.load(Ordering::Relaxed) {
-                        for (mixer, queue) in [
-                            (&mut *mix, &shared.soundboard),
-                            (&mut *preview, &shared.preview),
-                        ] {
-                            while queue.len() < 960 {
-                                mixer.process(&mut mixed);
-                                queue.push(&mixed);
-                            }
-                        }
-                    } else {
-                        mix.stop_all();
-                        preview.stop_all();
-                    }
-                    publish_playback_activity(&shared, mix, preview);
-                    voices.store(
-                        mix.active_count() + preview.active_count(),
-                        Ordering::Relaxed,
-                    );
+                if let Some(mixers) = &mut mixers {
+                    mixers.refill(&shared, 960, &mut mixed);
                 }
                 captures[0].drain(&shared.recording);
                 captures[1].drain(&desktop.samples);
@@ -689,10 +750,8 @@ impl Worker {
             for capture in &mut captures {
                 let _ = capture.finish(false);
             }
-            if mixers.is_some() {
-                voices.store(0, Ordering::Relaxed);
-                shared.soundboard_active.store(false, Ordering::Release);
-                shared.preview_active.store(false, Ordering::Release);
+            if let Some(mixers) = &mut mixers {
+                mixers.clear(&shared);
             }
         });
         Self {
@@ -701,6 +760,7 @@ impl Worker {
             stop,
             join: Some(join),
             playing,
+            sound_playback,
             recording,
             recording_source,
             replay_samples,
@@ -710,29 +770,7 @@ impl Worker {
     fn send(&self, command: WorkerCommand) -> Result<()> {
         if let Some(playback) = &self.playback {
             match command {
-                WorkerCommand::Play {
-                    id,
-                    pcm,
-                    gain,
-                    looped,
-                    overlap,
-                    preview,
-                    reply,
-                } => {
-                    return playback.send(PlaybackCommand::Play {
-                        id,
-                        pcm,
-                        gain,
-                        looped,
-                        overlap,
-                        preview,
-                        reply,
-                    });
-                }
-                WorkerCommand::StopAll => return playback.stop_all(),
-                WorkerCommand::StopClip { id, reply } => {
-                    return playback.send(PlaybackCommand::StopClip { id, reply });
-                }
+                WorkerCommand::Playback(command) => return playback.send(command),
                 WorkerCommand::Reset {
                     clear_replay,
                     reply,
@@ -749,6 +787,19 @@ impl Worker {
             }
         }
         self.enqueue_capture(command)
+    }
+    fn send_playback(&self, command: PlaybackCommand) -> Result<()> {
+        self.send(WorkerCommand::Playback(command))
+    }
+    fn request<T>(
+        &self,
+        make_command: impl FnOnce(mpsc::Sender<Result<T>>) -> PlaybackCommand,
+    ) -> Result<T> {
+        let (reply, response) = mpsc::channel();
+        self.send_playback(make_command(reply))?;
+        response
+            .recv_timeout(Duration::from_secs(3))
+            .context("sound worker acknowledgement timed out")?
     }
     fn enqueue_capture(&self, command: WorkerCommand) -> Result<()> {
         self.tx
@@ -776,7 +827,7 @@ impl Worker {
     }
     fn stop_clip(&self, id: String) -> Result<()> {
         let (reply, acknowledgement) = mpsc::channel();
-        self.send(WorkerCommand::StopClip { id, reply })?;
+        self.send_playback(PlaybackCommand::StopClip { id, reply })?;
         acknowledgement
             .recv_timeout(Duration::from_secs(3))
             .context("audio worker clip-stop acknowledgement timed out")?
@@ -818,9 +869,31 @@ impl Drop for Worker {
     }
 }
 
+const HOLD_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct VoiceHold {
+    token: String,
+    preset_id: String,
+    settings: DspSettings,
+    expires: Instant,
+}
+
+fn validate_hold_token(token: &str) -> Result<()> {
+    ensure!(
+        (1..=64).contains(&token.len())
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+        "invalid hold token"
+    );
+    Ok(())
+}
+
 struct Engine {
     paths: Paths,
     library: Library,
+    playing_pcm: BTreeMap<String, Weak<ClipAudio>>,
+    voice_holds: Vec<VoiceHold>,
     preset_image_revision: u64,
     preset_revision: u64,
     session: Session,
@@ -866,6 +939,8 @@ impl Engine {
         Ok(Self {
             paths,
             library,
+            playing_pcm: BTreeMap::new(),
+            voice_holds: Vec::new(),
             preset_image_revision: 0,
             preset_revision: 0,
             session,
@@ -895,6 +970,101 @@ impl Engine {
         persist_private_file(&path, &bytes)?;
         self.session = candidate;
         Ok(())
+    }
+    fn effective_settings(&self) -> &DspSettings {
+        self.voice_holds
+            .last()
+            .map_or(&self.session.settings, |hold| &hold.settings)
+    }
+    fn playback_pcm(&mut self, id: &str) -> Result<Arc<ClipAudio>> {
+        if let Some(pcm) = self.playing_pcm.get(id).and_then(Weak::upgrade) {
+            return Ok(pcm);
+        }
+        self.playing_pcm.retain(|_, audio| audio.strong_count() > 0);
+        // At most 16 live voices on each bus plus one candidate. Always index
+        // the candidate in case a full mixer frees a slot while decoding.
+        ensure!(
+            self.playing_pcm.len() <= MAX_PLAYING_CLIPS * 2,
+            "too many pending sound clips"
+        );
+        let pcm = self.library.load_clip(id)?;
+        self.playing_pcm.insert(id.to_owned(), Arc::downgrade(&pcm));
+        Ok(pcm)
+    }
+    fn selected_preset(&self) -> Option<&str> {
+        self.voice_holds
+            .last()
+            .map(|hold| hold.preset_id.as_str())
+            .or(self.session.selected_preset.as_deref())
+    }
+    fn commit_voice(&mut self, id: Option<String>, settings: DspSettings) -> Result<()> {
+        let mut candidate = self.session.clone();
+        candidate.settings = settings;
+        candidate.selected_preset = id;
+        self.commit_session(candidate)?;
+        self.voice_holds.clear();
+        self.shared.dsp.store(settings);
+        Ok(())
+    }
+    fn expire_voice_holds(&mut self, now: Instant) {
+        let top_expired = self
+            .voice_holds
+            .last()
+            .is_some_and(|hold| hold.expires <= now);
+        self.voice_holds.retain(|hold| hold.expires > now);
+        if top_expired {
+            self.shared.dsp.store(*self.effective_settings());
+        }
+    }
+    fn begin_voice_hold(&mut self, token: String, id: String) -> Result<()> {
+        validate_hold_token(&token)?;
+        if let Some(hold) = self.voice_holds.iter_mut().find(|hold| hold.token == token) {
+            ensure!(hold.preset_id == id, "voice hold token already in use");
+            hold.expires = Instant::now() + HOLD_TIMEOUT;
+            return Ok(());
+        }
+        ensure!(
+            self.voice_holds.len() < MAX_VOICE_HOLDS,
+            "too many simultaneous voice holds"
+        );
+        let preset = self.library.preset(&id)?;
+        self.voice_holds.push(VoiceHold {
+            token,
+            preset_id: preset.id,
+            settings: preset.settings,
+            expires: Instant::now() + HOLD_TIMEOUT,
+        });
+        self.shared.dsp.store(preset.settings);
+        Ok(())
+    }
+    fn end_voice_hold(&mut self, token: &str) -> Result<bool> {
+        validate_hold_token(token)?;
+        let Some(index) = self.voice_holds.iter().position(|hold| hold.token == token) else {
+            return Ok(false);
+        };
+        self.voice_holds.remove(index);
+        if index == self.voice_holds.len() {
+            self.shared.dsp.store(*self.effective_settings());
+        }
+        Ok(true)
+    }
+    fn renew_voice_holds(&mut self, tokens: &[String]) -> Result<usize> {
+        ensure!(
+            tokens.len() <= MAX_VOICE_HOLDS,
+            "too many voice hold tokens"
+        );
+        for token in tokens {
+            validate_hold_token(token)?;
+        }
+        let expires = Instant::now() + HOLD_TIMEOUT;
+        let mut renewed = 0;
+        for hold in &mut self.voice_holds {
+            if tokens.contains(&hold.token) {
+                hold.expires = expires;
+                renewed += 1;
+            }
+        }
+        Ok(renewed)
     }
     fn apply_controls(&mut self, candidate: Session, monitor: Option<bool>) -> Result<()> {
         self.commit_session(candidate)?;
@@ -961,6 +1131,7 @@ impl Engine {
         self.worker.reset_desktop(clear_replay)
     }
     fn check_audio_health(&mut self) {
+        self.expire_voice_holds(Instant::now());
         if self.desktop.is_some() && !self.desktop_shared.active.load(Ordering::Acquire) {
             let result = self.stop_desktop(false);
             self.desktop_error = Some(match result {
@@ -1054,6 +1225,7 @@ impl Engine {
         match command {
             Command::Status => {
                 let virtual_microphone = self.virtual_microphone_status();
+                let settings = self.effective_settings();
                 let capabilities = json!({
                     "dsp": true, "soundboard": true, "processed_recording": true,
                     "replay": true, "pitch": true, "formant": true, "chorus": true,
@@ -1083,9 +1255,11 @@ impl Engine {
                     "config": self.session.config, "resolved_config": self.resolved_config,
                     "audio_requested": self.session.audio_enabled,
                     "audio_connecting": self.session.audio_enabled && self.audio.is_none(),
-                    "settings": self.session.settings, "selected_preset": self.session.selected_preset,
+                    "settings": settings, "selected_preset": self.selected_preset(),
                     "bypass": self.shared.bypass.load(Ordering::Relaxed),
                     "muted": self.shared.muted.load(Ordering::Relaxed),
+                    "soundboard_mutes_mic": self.shared.metrics.active.load(Ordering::Relaxed) && self.shared.soundboard_mutes_mic.load(Ordering::Relaxed),
+                    "sound_playback": *self.worker.sound_playback.lock().unwrap_or_else(|e| e.into_inner()),
                     "monitor": self.shared.monitor_enabled.load(Ordering::Relaxed),
                     "monitor_gain": self.session.monitor_gain, "soundboard_gain": self.session.soundboard_gain,
                     "metrics": self.shared.metrics.snapshot(), "playing": self.worker.playing.load(Ordering::Relaxed),
@@ -1152,11 +1326,7 @@ impl Engine {
             }
             Command::Configure { settings } => {
                 settings.validate().map_err(anyhow::Error::msg)?;
-                let mut candidate = self.session.clone();
-                candidate.settings = settings;
-                candidate.selected_preset = None;
-                self.commit_session(candidate)?;
-                self.shared.dsp.store(settings);
+                self.commit_voice(None, settings)?;
                 Ok(json!({"settings":settings}))
             }
             Command::SetControls {
@@ -1215,18 +1385,19 @@ impl Engine {
                 Ok(json!({"cleared":true}))
             }
             Command::SelectPreset { id } => {
-                let preset = self
-                    .library
-                    .presets()?
-                    .into_iter()
-                    .find(|p| p.id == id)
-                    .ok_or_else(|| anyhow!("unknown preset: {id}"))?;
-                let mut candidate = self.session.clone();
-                candidate.settings = preset.settings;
-                candidate.selected_preset = Some(preset.id.clone());
-                self.commit_session(candidate)?;
-                self.shared.dsp.store(preset.settings);
+                let preset = self.library.preset(&id)?;
+                self.commit_voice(Some(preset.id.clone()), preset.settings)?;
                 Ok(serde_json::to_value(preset)?)
+            }
+            Command::BeginVoiceHold { token, id } => {
+                self.begin_voice_hold(token, id)?;
+                Ok(json!({"held":true}))
+            }
+            Command::EndVoiceHold { token } => {
+                Ok(json!({"released": self.end_voice_hold(&token)?}))
+            }
+            Command::RenewVoiceHolds { tokens } => {
+                Ok(json!({"renewed": self.renew_voice_holds(&tokens)?}))
             }
             Command::SavePreset { id, name, settings } => {
                 settings.validate().map_err(anyhow::Error::msg)?;
@@ -1280,12 +1451,27 @@ impl Engine {
                 end_seconds,
                 &name,
             )?)?),
+            Command::SetClipMuteMic { id, enabled } => {
+                let clip = self.library.set_clip_mute_mic(&id, enabled)?;
+                if let Some(audio) = self.playing_pcm.get(&id).and_then(Weak::upgrade) {
+                    audio.set_mute_mic(enabled);
+                }
+                Ok(serde_json::to_value(clip)?)
+            }
+            Command::SetClipStopOtherSounds { id, enabled } => {
+                let clip = self.library.set_clip_stop_other_sounds(&id, enabled)?;
+                if let Some(audio) = self.playing_pcm.get(&id).and_then(Weak::upgrade) {
+                    audio.set_stop_other_sounds(enabled);
+                }
+                Ok(serde_json::to_value(clip)?)
+            }
             Command::RemoveClip { id } => {
                 // Validate ID and existence using metadata before stopping any
                 // voices. Removal never loads PCM or deletes retained audio.
                 self.library.clip(&id)?;
                 self.worker.stop_clip(id.clone())?;
                 self.library.remove_clip(&id)?;
+                self.playing_pcm.remove(&id);
                 Ok(json!({"removed":true,"id":id}))
             }
             Command::Play {
@@ -1299,22 +1485,87 @@ impl Engine {
                     bail!("start audio before playing sounds");
                 }
                 validate_gain(gain)?;
-                let pcm = self.library.load_clip(&id)?;
-                let (tx, rx) = mpsc::channel();
-                self.worker.send(WorkerCommand::Play {
+                let pcm = self.playback_pcm(&id)?;
+                self.worker.request(|reply| PlaybackCommand::Play {
                     id,
                     pcm,
                     gain,
                     looped,
                     overlap,
                     preview,
-                    reply: tx,
+                    reply,
                 })?;
-                rx.recv_timeout(Duration::from_secs(3))??;
                 Ok(json!({"playing":true,"preview":preview}))
             }
+            Command::ToggleSoundPause { id, looped } => {
+                ensure!(
+                    self.shared.metrics.active.load(Ordering::Relaxed),
+                    "start audio before playing sounds"
+                );
+                let toggle = |worker: &Worker, pcm| {
+                    worker.request(|reply| PlaybackCommand::ToggleSoundPause {
+                        id: id.clone(),
+                        looped,
+                        pcm,
+                        reply,
+                    })
+                };
+                let cached = self.playing_pcm.get(&id).and_then(Weak::upgrade);
+                let state = match toggle(&self.worker, cached)? {
+                    Some(state) => state,
+                    None => {
+                        // Commands are serial. Load only when the mixer needs PCM
+                        // to start/resume, preserving its cursor if decoding fails.
+                        let pcm = self.playback_pcm(&id)?;
+                        toggle(&self.worker, Some(pcm))?.context("missing sound PCM")?
+                    }
+                };
+                Ok(json!({"state":state}))
+            }
+            Command::StopPausableSound { id } => {
+                self.worker
+                    .request(|reply| PlaybackCommand::StopPausableSound { id, reply })?;
+                Ok(json!({"stopped":true}))
+            }
+            Command::BeginSoundHold { token, id } => {
+                validate_hold_token(&token)?;
+                ensure!(
+                    self.shared.metrics.active.load(Ordering::Relaxed),
+                    "start audio before playing sounds"
+                );
+                let pcm = self.playback_pcm(&id)?;
+                self.worker
+                    .request(|reply| PlaybackCommand::BeginSoundHold {
+                        id,
+                        token,
+                        pcm,
+                        reply,
+                    })?;
+                Ok(json!({"held":true}))
+            }
+            Command::EndSoundHold { token } => {
+                validate_hold_token(&token)?;
+                let released = self
+                    .worker
+                    .request(|reply| PlaybackCommand::EndSoundHold { token, reply })?;
+                Ok(json!({"released":released}))
+            }
+            Command::RenewSoundHolds { tokens } => {
+                ensure!(
+                    tokens.len() <= MAX_PLAYING_CLIPS,
+                    "too many sound hold tokens"
+                );
+                for token in &tokens {
+                    validate_hold_token(token)?;
+                }
+                let renewed = self
+                    .worker
+                    .request(|reply| PlaybackCommand::RenewSoundHolds { tokens, reply })?;
+                Ok(json!({"renewed":renewed}))
+            }
             Command::StopSounds => {
-                self.worker.send(WorkerCommand::StopAll)?;
+                self.worker
+                    .request(|reply| PlaybackCommand::StopAll { reply })?;
                 Ok(json!({"stopped":true}))
             }
             Command::StartDesktopCapture { output_device } => {
@@ -1478,7 +1729,13 @@ mod tests {
     fn playback_reserve_covers_real_batches_and_keeps_stop_tail_bounded() -> Result<()> {
         let queue = SampleQueue::new(SAMPLE_RATE as usize / 2);
         let mut mixer = Mixer::new();
-        mixer.play("loop", Arc::new(vec![0.25; 480]), 1.0, true, false)?;
+        mixer.play(
+            "loop",
+            Arc::new(ClipAudio::new(vec![0.25; 480], false)),
+            1.0,
+            true,
+            false,
+        )?;
         let target = playback_queue_target(1024);
         let mut block = [0.0; MIX_BLOCK_FRAMES];
         fill_playback_queue(&mut mixer, &queue, target, &mut block);
@@ -1518,9 +1775,9 @@ mod tests {
         let worker = Worker::spawn(shared.clone(), desktop);
         let play = |id: &str, preview: bool, looped: bool| -> Result<()> {
             let (reply, received) = mpsc::channel();
-            worker.send(WorkerCommand::Play {
+            worker.send_playback(PlaybackCommand::Play {
                 id: id.into(),
-                pcm: Arc::new(vec![0.1; 480]),
+                pcm: Arc::new(ClipAudio::new(vec![0.1; 480], false)),
                 gain: 1.0,
                 looped,
                 overlap: false,
@@ -1535,14 +1792,14 @@ mod tests {
         assert!(shared.soundboard_active.load(Ordering::Acquire));
         assert!(shared.preview_active.load(Ordering::Acquire));
         let (reply, received) = mpsc::channel();
-        worker.send(WorkerCommand::StopClip {
+        worker.send_playback(PlaybackCommand::StopClip {
             id: "board".into(),
             reply,
         })?;
         received.recv_timeout(Duration::from_secs(3))??;
         assert!(!shared.soundboard_active.load(Ordering::Acquire));
         assert!(shared.preview_active.load(Ordering::Acquire));
-        worker.send(WorkerCommand::StopAll)?;
+        worker.request(|reply| PlaybackCommand::StopAll { reply })?;
         worker.reset_desktop(false)?; // A command barrier, without waiting for a worker tick.
         assert!(!shared.soundboard_active.load(Ordering::Acquire));
         assert!(!shared.preview_active.load(Ordering::Acquire));
@@ -1580,9 +1837,9 @@ mod tests {
         let stall = worker.stall_capture()?;
         for (id, value, preview) in [("board", 0.25, false), ("preview", 0.125, true)] {
             let (reply, acknowledgement) = mpsc::channel();
-            worker.send(WorkerCommand::Play {
+            worker.send_playback(PlaybackCommand::Play {
                 id: id.into(),
-                pcm: Arc::new(vec![value; 480]),
+                pcm: Arc::new(ClipAudio::new(vec![value; 480], false)),
                 gain: 1.0,
                 looped: true,
                 overlap: false,
@@ -1627,7 +1884,7 @@ mod tests {
         assert!(stop_began.elapsed() < Duration::from_secs(1));
         assert!(!shared.soundboard_active.load(Ordering::Acquire));
         assert!(shared.preview_active.load(Ordering::Acquire));
-        worker.send(WorkerCommand::StopAll)?;
+        worker.request(|reply| PlaybackCommand::StopAll { reply })?;
         assert!(!shared.preview_active.load(Ordering::Acquire));
         assert_eq!(worker.playing.load(Ordering::Relaxed), 0);
         assert!(stall.blocked.load(Ordering::Acquire));
@@ -1646,6 +1903,149 @@ mod tests {
             data: p.join("data"),
             socket: p.join("runtime/control.sock"),
         }
+    }
+    #[test]
+    fn overlapping_voice_holds_restore_the_live_mix_and_preserve_session_controls() -> Result<()> {
+        let paths = test_paths();
+        let mut engine = Engine::new(paths.clone())?;
+        let stop = AtomicBool::new(false);
+        let base = DspSettings {
+            gain_db: -3.5,
+            ..Default::default()
+        };
+        engine.execute(Command::Configure { settings: base }, &stop)?;
+        let session_file = paths.data.join("session.json");
+        let bytes_before = fs::read(&session_file)?;
+        let hold = |token: &str, id: &str| Command::BeginVoiceHold {
+            token: token.into(),
+            id: id.into(),
+        };
+        let end = |token: &str| Command::EndVoiceHold {
+            token: token.into(),
+        };
+        engine.execute(hold("key-1", "builtin.deep"), &stop)?;
+        let deep = engine.shared.dsp.load();
+        assert_ne!(deep, base);
+        engine.execute(hold("key-2", "builtin.robot"), &stop)?;
+        engine.execute(hold("key-1", "builtin.deep"), &stop)?;
+        let status = engine.execute(Command::Status, &stop)?;
+        assert_eq!(status["selected_preset"], "builtin.robot");
+        assert_eq!(
+            status["settings"],
+            serde_json::to_value(engine.shared.dsp.load())?
+        );
+        assert_eq!(fs::read(&session_file)?, bytes_before);
+        engine.execute(end("key-2"), &stop)?;
+        assert_eq!(engine.shared.dsp.load(), deep);
+        engine.execute(hold("key-3", "builtin.robot"), &stop)?;
+        engine.execute(end("key-1"), &stop)?;
+        assert_eq!(engine.selected_preset(), Some("builtin.robot"));
+        engine.execute(
+            Command::SetControls {
+                bypass: Some(true),
+                muted: Some(true),
+                monitor: None,
+                monitor_gain: None,
+                soundboard_gain: None,
+            },
+            &stop,
+        )?;
+        let saved: Session = serde_json::from_slice(&fs::read(&session_file)?)?;
+        assert_eq!(saved.settings, base);
+        assert!(saved.selected_preset.is_none() && saved.bypass && saved.muted);
+        engine.execute(end("key-3"), &stop)?;
+        let status = engine.execute(Command::Status, &stop)?;
+        assert_eq!(status["selected_preset"], Value::Null);
+        assert_eq!(status["settings"], serde_json::to_value(base)?);
+        assert_eq!(engine.shared.dsp.load(), base);
+        assert_eq!(status["bypass"], true);
+        assert_eq!(status["muted"], true);
+        drop(engine);
+        fs::remove_dir_all(paths.data.parent().unwrap())?;
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_selection_supersedes_holds_only_after_a_valid_commit() -> Result<()> {
+        let paths = test_paths();
+        let mut engine = Engine::new(paths.clone())?;
+        let stop = AtomicBool::new(false);
+        let select = |id: &str| Command::SelectPreset { id: id.into() };
+        engine.execute(select("builtin.clean"), &stop)?;
+        engine.begin_voice_hold("first".into(), "builtin.radio".into())?;
+        assert!(engine.execute(select("missing"), &stop).is_err());
+        assert_eq!(engine.selected_preset(), Some("builtin.radio"));
+        engine.execute(select("builtin.radio"), &stop)?;
+        assert_eq!(engine.renew_voice_holds(&["first".into()])?, 0);
+        assert!(!engine.end_voice_hold("first")?);
+        assert_eq!(engine.selected_preset(), Some("builtin.radio"));
+        assert_eq!(
+            engine.session.selected_preset.as_deref(),
+            Some("builtin.radio")
+        );
+        engine.begin_voice_hold("second".into(), "builtin.robot".into())?;
+        let custom = DspSettings {
+            gain_db: 4.0,
+            ..Default::default()
+        };
+        engine.execute(Command::Configure { settings: custom }, &stop)?;
+        assert!(!engine.end_voice_hold("second")?);
+        assert_eq!(engine.shared.dsp.load(), custom);
+        assert!(engine.selected_preset().is_none());
+        drop(engine);
+        fs::remove_dir_all(paths.data.parent().unwrap())?;
+        Ok(())
+    }
+
+    #[test]
+    fn voice_holds_are_bounded_and_expire_without_a_key_release() -> Result<()> {
+        let paths = test_paths();
+        let mut engine = Engine::new(paths.clone())?;
+        assert!(
+            engine
+                .begin_voice_hold("".into(), "builtin.radio".into())
+                .is_err()
+        );
+        for i in 0..MAX_VOICE_HOLDS {
+            engine.begin_voice_hold(i.to_string(), "builtin.radio".into())?;
+        }
+        assert!(
+            engine
+                .begin_voice_hold("extra".into(), "builtin.deep".into())
+                .is_err()
+        );
+        assert!(
+            engine
+                .begin_voice_hold("0".into(), "builtin.deep".into())
+                .is_err()
+        );
+        let now = Instant::now();
+        // Force the deadlines to elapse in the same maintenance loop the service
+        // runs between IPC requests. Leave one live lease eligible for renewal.
+        for hold in &mut engine.voice_holds {
+            hold.expires = now;
+        }
+        engine.voice_holds[0].expires = now + Duration::from_secs(60);
+        engine.check_audio_health();
+        assert_eq!(engine.voice_holds.len(), 1);
+        let renewal = engine.execute(
+            Command::RenewVoiceHolds {
+                tokens: vec!["0".into(), "1".into()],
+            },
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(renewal["renewed"], 1);
+        let deadline = engine.voice_holds[0].expires;
+        assert!(deadline >= now + HOLD_TIMEOUT);
+        engine.expire_voice_holds(deadline - Duration::from_millis(1));
+        assert_eq!(engine.selected_preset(), Some("builtin.radio"));
+        engine.expire_voice_holds(deadline);
+        assert!(engine.voice_holds.is_empty());
+        assert_eq!(engine.shared.dsp.load(), DspSettings::default());
+        assert_eq!(engine.renew_voice_holds(&["0".into()])?, 0);
+        drop(engine);
+        fs::remove_dir_all(paths.data.parent().unwrap())?;
+        Ok(())
     }
     #[test]
     fn session_socket_persistence_and_exclusive_owner() -> Result<()> {
@@ -1714,6 +2114,380 @@ mod tests {
         Ok(())
     }
 
+    // Consume the call queue in place of a platform callback. Commands may
+    // leave a short, already-mixed tail ahead of the expected samples.
+    fn expect_mix(shared: &AudioShared, level: f32, gated: bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut audio = [0.; 480];
+        let mut mask = [false; 480];
+        loop {
+            let n = shared.soundboard.pop_with_mute(&mut audio, &mut mask);
+            if n == audio.len()
+                && mask.iter().all(|v| *v == gated)
+                && audio.iter().all(|v| (*v - level).abs() < 0.00001)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {level} with gate={gated}"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn clip_mute_follows_live_playback_and_leaves_manual_mute_alone() -> Result<()> {
+        let paths = test_paths();
+        let mut engine = Engine::new(paths.clone())?;
+        let clip = engine
+            .library
+            .save_clip(&[0.25; 7], voice_library::DEFAULT_BOARD_ID, "bell")?;
+        let stop = AtomicBool::new(false);
+        engine.shared.metrics.active.store(true, Ordering::Release);
+        engine.execute(
+            Command::BeginSoundHold {
+                id: clip.id.clone(),
+                token: "hold-bell".into(),
+            },
+            &stop,
+        )?;
+        expect_mix(&engine.shared, 0.25, false);
+        let setting = |enabled| Command::SetClipMuteMic {
+            id: clip.id.clone(),
+            enabled,
+        };
+        assert_eq!(engine.execute(setting(true), &stop)?["mute_mic"], true);
+        expect_mix(&engine.shared, 0.25, true);
+        assert_eq!(engine.execute(Command::ToggleMute, &stop)?["muted"], true);
+        engine.execute(
+            Command::Play {
+                id: clip.id.clone(),
+                preview: true,
+                gain: 1.,
+                looped: true,
+                overlap: true,
+            },
+            &stop,
+        )?;
+        engine.execute(
+            Command::EndSoundHold {
+                token: "hold-bell".into(),
+            },
+            &stop,
+        )?;
+        expect_mix(&engine.shared, 0., false); // only the preview remains
+        let toggle = || Command::ToggleSoundPause {
+            id: clip.id.clone(),
+            looped: true,
+        };
+        engine.execute(toggle(), &stop)?;
+        expect_mix(&engine.shared, 0.25, true);
+        engine.execute(toggle(), &stop)?;
+        expect_mix(&engine.shared, 0., false);
+        assert_eq!(engine.execute(setting(false), &stop)?["mute_mic"], false);
+        engine.execute(toggle(), &stop)?;
+        expect_mix(&engine.shared, 0.25, false);
+        assert!(engine.shared.muted.load(Ordering::Relaxed) && engine.session.muted);
+        drop(engine);
+        fs::remove_dir_all(paths.data.parent().unwrap())?;
+        Ok(())
+    }
+
+    #[test]
+    fn starting_a_marked_sound_replaces_only_other_live_call_plays() -> Result<()> {
+        let paths = test_paths();
+        let mut engine = Engine::new(paths.clone())?;
+        let board = voice_library::DEFAULT_BOARD_ID;
+        let bell = engine.library.save_clip(&[0.125; 16], board, "Bell")?;
+        let song = engine.library.save_clip(&[0.25; 16], board, "Song")?;
+        let stop = AtomicBool::new(false);
+        let play = |id: &str, preview| Command::Play {
+            id: id.into(),
+            preview,
+            looped: true,
+            overlap: false,
+            gain: 1.,
+        };
+        let select = |enabled| Command::SetClipStopOtherSounds {
+            id: bell.id.clone(),
+            enabled,
+        };
+        engine.shared.metrics.active.store(true, Ordering::Release);
+        engine.execute(
+            Command::SetClipMuteMic {
+                id: song.id.clone(),
+                enabled: true,
+            },
+            &stop,
+        )?;
+        engine.execute(
+            Command::ToggleSoundPause {
+                id: song.id.clone(),
+                looped: true,
+            },
+            &stop,
+        )?;
+        engine.execute(play(&song.id, true), &stop)?;
+        assert_eq!(
+            engine.execute(select(true), &stop)?["stop_other_sounds"],
+            true
+        );
+
+        // A failed decode must leave the current call and headphone preview running.
+        let offline = paths.data.join("bell-offline.wav");
+        fs::rename(&bell.path, &offline)?;
+        assert!(engine.execute(play(&bell.id, false), &stop).is_err());
+        assert_eq!(engine.execute(Command::Status, &stop)?["playing"], 2);
+        expect_mix(&engine.shared, 0.25, true);
+        fs::rename(&offline, &bell.path)?;
+
+        // The same marked file is allowed to layer over other headphone previews.
+        engine.execute(play(&bell.id, true), &stop)?;
+        assert_eq!(engine.execute(Command::Status, &stop)?["playing"], 3);
+        assert_eq!(
+            engine.execute(select(false), &stop)?["stop_other_sounds"],
+            false
+        );
+        engine.execute(play(&bell.id, false), &stop)?;
+        expect_mix(&engine.shared, 0.375, true);
+        engine.execute(select(true), &stop)?; // Takes effect on the next trigger.
+        expect_mix(&engine.shared, 0.375, true);
+        engine.execute(play(&bell.id, false), &stop)?;
+        let status = engine.execute(Command::Status, &stop)?;
+        assert_eq!(status["playing"], 3);
+        assert_eq!(status["sound_playback"], json!({}));
+        assert_eq!(status["muted"], false);
+        expect_mix(&engine.shared, 0.125, false);
+
+        // Both copies in the headphones continue after the call has switched.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut preview = [0.; 480];
+        loop {
+            if engine.shared.preview.pop(&mut preview) == preview.len()
+                && preview
+                    .iter()
+                    .all(|sample| (*sample - 0.375).abs() < 0.00001)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "both preview sounds should still be audible"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        drop(engine);
+        fs::remove_dir_all(paths.data.parent().unwrap())?;
+        Ok(())
+    }
+
+    #[test]
+    fn pausable_sound_is_independent_and_keeps_its_bookmark_if_pcm_is_unavailable() -> Result<()> {
+        let paths = test_paths();
+        let mut engine = Engine::new(paths.clone())?;
+        let clip = engine.library.save_clip(
+            &[0.125; 240],
+            voice_library::DEFAULT_BOARD_ID,
+            "Pausable bell",
+        )?;
+        let other = engine.library.save_clip(
+            &[0.25; 200],
+            voice_library::DEFAULT_BOARD_ID,
+            "Other bell",
+        )?;
+        let stop = AtomicBool::new(false);
+        let toggle = |id: &str| Command::ToggleSoundPause {
+            id: id.into(),
+            looped: true,
+        };
+        let status = |engine: &mut Engine| -> Result<Value> {
+            Ok(engine.execute(Command::Status, &stop)?["sound_playback"].clone())
+        };
+        let default_loop: Command =
+            serde_json::from_value(json!({"op":"toggle_sound_pause","id":clip.id}))?;
+        assert!(matches!(
+            default_loop,
+            Command::ToggleSoundPause { looped: false, .. }
+        ));
+        assert!(engine.execute(toggle(&clip.id), &stop).is_err());
+        engine.shared.metrics.active.store(true, Ordering::Release);
+        for id in [&clip.id, &other.id] {
+            assert_eq!(engine.execute(toggle(id), &stop)?["state"], "playing");
+        }
+        assert_eq!(engine.execute(toggle(&clip.id), &stop)?["state"], "paused");
+        assert_eq!(engine.playing_pcm[&clip.id].strong_count(), 0);
+        let unavailable = paths.data.join("clip-held-for-test");
+        fs::rename(&clip.path, &unavailable)?;
+        assert!(engine.execute(toggle(&clip.id), &stop).is_err());
+        assert_eq!(
+            status(&mut engine)?,
+            json!({(&clip.id):"paused", (&other.id):"playing"})
+        );
+        fs::rename(&unavailable, &clip.path)?;
+        assert_eq!(engine.execute(toggle(&clip.id), &stop)?["state"], "playing");
+        for preview in [false, true] {
+            engine.execute(
+                Command::Play {
+                    id: clip.id.clone(),
+                    gain: 1.0,
+                    looped: true,
+                    overlap: false,
+                    preview,
+                },
+                &stop,
+            )?;
+        }
+        engine.execute(
+            Command::BeginSoundHold {
+                token: "bell-key".into(),
+                id: clip.id.clone(),
+            },
+            &stop,
+        )?;
+        assert_eq!(engine.playing_pcm[&clip.id].strong_count(), 4);
+        assert_eq!(engine.execute(toggle(&clip.id), &stop)?["state"], "paused");
+        assert_eq!(engine.playing_pcm[&clip.id].strong_count(), 3);
+        engine.execute(
+            Command::StopPausableSound {
+                id: clip.id.clone(),
+            },
+            &stop,
+        )?;
+        assert_eq!(engine.playing_pcm[&clip.id].strong_count(), 3);
+        assert_eq!(status(&mut engine)?, json!({(&other.id):"playing"}));
+        engine.execute(toggle(&other.id), &stop)?;
+        engine.execute(
+            Command::RemoveClip {
+                id: other.id.clone(),
+            },
+            &stop,
+        )?;
+        assert_eq!(status(&mut engine)?, json!({}));
+        engine.execute(toggle(&clip.id), &stop)?;
+        engine.execute(toggle(&clip.id), &stop)?;
+        engine.execute(Command::StopSounds, &stop)?;
+        assert_eq!(engine.playing_pcm[&clip.id].strong_count(), 0);
+        assert_eq!(status(&mut engine)?, json!({}));
+        engine.execute(toggle(&clip.id), &stop)?;
+        engine.execute(toggle(&clip.id), &stop)?;
+        engine.execute(Command::Stop, &stop)?;
+        assert_eq!(status(&mut engine)?, json!({}));
+        drop(engine);
+        fs::remove_dir_all(paths.data.parent().unwrap())?;
+        Ok(())
+    }
+
+    #[test]
+    fn pausable_status_clears_after_eof_and_loss_of_audio() -> Result<()> {
+        let paths = test_paths();
+        let mut engine = Engine::new(paths.clone())?;
+        let clip = engine.library.save_clip(
+            &[0.125; 240],
+            voice_library::DEFAULT_BOARD_ID,
+            "Short play",
+        )?;
+        let stop = AtomicBool::new(false);
+        let toggle = |looped| Command::ToggleSoundPause {
+            id: clip.id.clone(),
+            looped,
+        };
+        let wait_for_idle = |engine: &Engine| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !engine.worker.sound_playback.lock().unwrap().is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "worker left a completed or disconnected transport in status"
+                );
+                // No physical backend is open. This is the only prepared-queue consumer.
+                engine.shared.soundboard.discard();
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        engine.shared.metrics.active.store(true, Ordering::Release);
+        assert_eq!(engine.execute(toggle(false), &stop)?["state"], "playing");
+        wait_for_idle(&engine);
+        assert_eq!(
+            engine.execute(Command::Status, &stop)?["sound_playback"],
+            json!({})
+        );
+        assert_eq!(engine.execute(toggle(true), &stop)?["state"], "playing");
+        assert_eq!(engine.execute(toggle(true), &stop)?["state"], "paused");
+        engine.shared.metrics.active.store(false, Ordering::Release);
+        wait_for_idle(&engine);
+        assert_eq!(
+            engine.execute(Command::Status, &stop)?["sound_playback"],
+            json!({})
+        );
+        drop(engine);
+        fs::remove_dir_all(paths.data.parent().unwrap())?;
+        Ok(())
+    }
+    #[test]
+    fn sound_hold_is_independent_of_same_clip_play_and_preview() -> Result<()> {
+        let paths = test_paths();
+        let mut engine = Engine::new(paths.clone())?;
+        let clip = engine.library.save_clip(
+            &[0.125; 240],
+            voice_library::DEFAULT_BOARD_ID,
+            "Held bell",
+        )?;
+        let stop = AtomicBool::new(false);
+        let begin = || Command::BeginSoundHold {
+            token: "press-1".into(),
+            id: clip.id.clone(),
+        };
+        let end = || Command::EndSoundHold {
+            token: "press-1".into(),
+        };
+        let renew = || Command::RenewSoundHolds {
+            tokens: vec!["press-1".into(), "absent".into()],
+        };
+        assert!(engine.execute(begin(), &stop).is_err());
+        engine.shared.metrics.active.store(true, Ordering::Release);
+        assert_eq!(engine.execute(begin(), &stop)?, json!({"held":true}));
+        assert_eq!(engine.execute(begin(), &stop)?, json!({"held":true}));
+        for preview in [false, true] {
+            engine.execute(
+                Command::Play {
+                    id: clip.id.clone(),
+                    gain: 1.0,
+                    looped: true,
+                    overlap: false,
+                    preview,
+                },
+                &stop,
+            )?;
+        }
+        // One held, one manual and one preview share a single decoded buffer.
+        assert_eq!(engine.playing_pcm[&clip.id].strong_count(), 3);
+        assert_eq!(engine.execute(renew(), &stop)?, json!({"renewed":1}));
+        assert_eq!(engine.execute(end(), &stop)?, json!({"released":true}));
+        assert_eq!(engine.playing_pcm[&clip.id].strong_count(), 2);
+        assert_eq!(engine.execute(end(), &stop)?, json!({"released":false}));
+        assert_eq!(engine.execute(renew(), &stop)?, json!({"renewed":0}));
+
+        // Stop-all cancels the lease, including if the listener is still
+        // receiving key repeats. A subsequent renew cannot restart the clip.
+        engine.execute(begin(), &stop)?;
+        engine.execute(Command::StopSounds, &stop)?;
+        assert_eq!(engine.execute(renew(), &stop)?, json!({"renewed":0}));
+        assert_eq!(engine.playing_pcm[&clip.id].strong_count(), 0);
+        engine.execute(begin(), &stop)?;
+        engine.execute(
+            Command::RemoveClip {
+                id: clip.id.clone(),
+            },
+            &stop,
+        )?;
+        assert_eq!(engine.execute(renew(), &stop)?, json!({"renewed":0}));
+        assert_eq!(engine.execute(end(), &stop)?, json!({"released":false}));
+        assert!(!engine.playing_pcm.contains_key(&clip.id));
+        assert!(engine.execute(begin(), &stop).is_err());
+        drop(engine);
+        fs::remove_dir_all(paths.data.parent().unwrap())?;
+        Ok(())
+    }
     #[test]
     fn remove_clip_stops_only_its_mix_and_preview_instances_and_persists() -> Result<()> {
         let paths = test_paths();
@@ -1792,13 +2566,15 @@ mod tests {
         // synthetic callback would. Newly produced audio contains the other ID.
         let maximum_tail = if cfg!(windows) { 4800 } else { 960 };
         let mut tail = vec![0.0; maximum_tail];
-        for queue in [&engine.shared.soundboard, &engine.shared.preview] {
-            // Snapshot once: the producer may already refill with the remaining
-            // ID while this synthetic callback drains the prepared mixed tail.
-            let prepared = queue.len();
-            assert!((1..=maximum_tail).contains(&prepared));
-            assert_eq!(queue.pop(&mut tail[..prepared]), prepared);
-        }
+        let prepared = engine.shared.soundboard.len();
+        assert!((1..=maximum_tail).contains(&prepared));
+        assert_eq!(
+            engine.shared.soundboard.pop(&mut tail[..prepared]),
+            prepared
+        );
+        let prepared = engine.shared.preview.len();
+        assert!((1..=maximum_tail).contains(&prepared));
+        assert_eq!(engine.shared.preview.pop(&mut tail[..prepared]), prepared);
         let deadline = Instant::now() + Duration::from_secs(3);
         while engine.shared.soundboard.len() < 480 || engine.shared.preview.len() < 480 {
             assert!(
@@ -1808,10 +2584,10 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         let mut samples = [0.0; 480];
-        for queue in [&engine.shared.soundboard, &engine.shared.preview] {
-            assert_eq!(queue.pop(&mut samples), samples.len());
-            assert!(samples.iter().all(|sample| (*sample - 0.2).abs() < 0.00001));
-        }
+        assert_eq!(engine.shared.soundboard.pop(&mut samples), samples.len());
+        assert!(samples.iter().all(|sample| (*sample - 0.2).abs() < 0.00001));
+        assert_eq!(engine.shared.preview.pop(&mut samples), samples.len());
+        assert!(samples.iter().all(|sample| (*sample - 0.2).abs() < 0.00001));
         assert_eq!(engine.shared.metrics.frames.load(Ordering::Relaxed), 0);
         assert!(
             engine

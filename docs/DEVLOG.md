@@ -768,3 +768,22 @@ A interface inclui retratos para as duas vozes embutidas. As miniaturas de
 carregadas pelo mesmo caminho usado pelo catálogo. Os testes verificam os
 dois desenhos, a dimensão das miniaturas e a prioridade da imagem pessoal.
 O catálogo distribuído continua com 12 vozes embutidas e 18 receitas.
+
+## 2026-12-01 — Atalhos individuais e controles do Soundboard
+
+No KDE/Wayland, cada voz e cada clipe podem ter uma tecla própria. Uma voz
+temporária volta à seleção anterior ao soltar a tecla. O Soundboard pode
+repetir enquanto a tecla estiver pressionada ou alternar entre tocar, pausar
+e retomar. Cartão e atalho compartilham a posição da reprodução pausável.
+
+A interface do Linux e a do Windows permitem silenciar o microfone durante
+um clipe ou encerrar os outros sons ao iniciá-lo. As escolhas ficam no SQLite.
+O mixer de pré-escuta segue independente da saída para a chamada.
+
+Nos ensaios de desenvolvimento, uma sessão privada de KDE/Wayland e PipeWire
+recebeu teclas e sinais de áudio sintéticos. Um clipe de 8 s retomou a nota
+intermediária após 8,87 s de pausa. Em outro ensaio, o botão e a tecla com a
+janela minimizada encerraram duas reproduções de painéis distintos. A pré-escuta
+seguiu audível nas 470 janelas consecutivas de 20 ms medidas durante as trocas.
+O grupo desse ensaio atingiu 334,9 MiB sob o limite de 3 GiB. A validação dos
+novos controles em áudio físico no Windows continua pendente.

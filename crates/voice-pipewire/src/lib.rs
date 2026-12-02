@@ -259,6 +259,7 @@ pub fn start(config: AudioConfig, shared: Arc<AudioShared>) -> Result<AudioHandl
         .context("resolved output missing")?;
     // Previous streams have stopped before the engine creates a replacement handle. These
     // queues have this backend as their sole consumer; do not replay their stale contents.
+    shared.soundboard_mutes_mic.store(false, Ordering::Relaxed);
     shared.soundboard.discard();
     shared.preview.discard();
     let (stop, receiver) = pw::channel::channel();
@@ -278,6 +279,7 @@ pub fn start(config: AudioConfig, shared: Arc<AudioShared>) -> Result<AudioHandl
             if let Err(error) = result {
                 let _ = ready_tx.try_send(Err(error.to_string()));
             }
+            state.soundboard_mutes_mic.store(false, Ordering::Relaxed);
             state.metrics.active.store(false, Ordering::Release);
             state
                 .metrics
@@ -654,7 +656,9 @@ impl Capture {
         for block in bytes.chunks(MAX_BLOCK * 4) {
             let n = block.len() / 4;
             let samples = &mut self.scratch[..n];
-            if self.shared.muted.load(Ordering::Relaxed) {
+            if self.shared.muted.load(Ordering::Relaxed)
+                || self.shared.soundboard_mutes_mic.load(Ordering::Relaxed)
+            {
                 // Keep the capture clock running without queueing speech from the mute period.
                 samples.fill(0.);
             } else {
@@ -696,6 +700,7 @@ struct SourceProcessor {
     dsp: voice_dsp::Processor,
     output: Box<[f32]>,
     scratch: Box<[f32]>,
+    mute_mic: Box<[bool]>,
     listening: Box<[f32]>,
 }
 impl SourceProcessor {
@@ -712,9 +717,24 @@ impl SourceProcessor {
             dsp: voice_dsp::Processor::new(rate),
             output: vec![0.; MAX_BLOCK].into_boxed_slice(),
             scratch: vec![0.; MAX_BLOCK].into_boxed_slice(),
+            mute_mic: vec![false; MAX_BLOCK].into_boxed_slice(),
             listening: vec![0.; MAX_BLOCK].into_boxed_slice(),
         }
     }
+    fn render(&mut self, bytes: &mut [u8], requested_frames: usize) -> usize {
+        let n = (bytes.len() / 4).min(requested_frames).min(MAX_BLOCK);
+        self.process(n);
+        for (bytes, sample) in bytes[..n * 4]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&self.output[..n])
+        {
+            bytes.copy_from_slice(&sample.to_le_bytes());
+        }
+        n
+    }
+
     fn process(&mut self, n: usize) {
         if n == 0 {
             return;
@@ -735,12 +755,18 @@ impl SourceProcessor {
                 .input_underruns
                 .fetch_add(1, Ordering::Relaxed);
         }
+        self.shared
+            .soundboard
+            .pop_with_mute(&mut self.scratch[..n], &mut self.mute_mic[..n]);
         let mut invalid = 0_u64;
         // Sanitize before stateful DSP so one bad input cannot poison filter/delay state.
-        for sample in &mut self.output[..n] {
+        for (sample, &gate) in self.output[..n].iter_mut().zip(&self.mute_mic[..n]) {
             if !sample.is_finite() {
                 *sample = 0.;
                 invalid += 1;
+            } else if gate {
+                // Keep speech under the clip out of stateful effects.
+                *sample = 0.;
             }
         }
         let settings = self.shared.dsp.load();
@@ -765,11 +791,17 @@ impl SourceProcessor {
         if muted || self.shared.muted.load(Ordering::Relaxed) {
             self.output[..n].fill(0.);
         }
-        self.scratch[..n].fill(0.);
-        self.shared.soundboard.pop(&mut self.scratch[..n]);
+        // Apply the gate again after DSP so delayed speech cannot bleed into the clip.
         let soundboard_gain = finite_gain(self.shared.soundboard_gain.load(Ordering::Relaxed));
         let mut peak = 0.0_f32;
-        for (out, sound) in self.output[..n].iter_mut().zip(&self.scratch[..n]) {
+        for ((out, sound), &gate) in self.output[..n]
+            .iter_mut()
+            .zip(&self.scratch[..n])
+            .zip(&self.mute_mic[..n])
+        {
+            if gate {
+                *out = 0.;
+            }
             let value = *out + sound * soundboard_gain;
             *out = if value.is_finite() {
                 value.clamp(-1., 1.)
@@ -779,6 +811,9 @@ impl SourceProcessor {
             };
             peak = peak.max(out.abs());
         }
+        self.shared
+            .soundboard_mutes_mic
+            .store(self.mute_mic[n - 1], Ordering::Relaxed);
         self.shared
             .metrics
             .non_finite_samples
@@ -870,20 +905,7 @@ fn output_process(stream: &pw::stream::Stream, state: &mut SourceProcessor, quan
         return;
     };
     let n = if let Some(bytes) = data.data() {
-        let n = bytes.len() / 4;
-        let n = n
-            .min(if requested == 0 { quantum } else { requested })
-            .min(MAX_BLOCK);
-        state.process(n);
-        for (bytes, value) in bytes[..n * 4]
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(&state.output[..n])
-        {
-            bytes.copy_from_slice(&value.to_le_bytes());
-        }
-        n
+        state.render(bytes, if requested == 0 { quantum } else { requested })
     } else {
         0
     };
@@ -1279,6 +1301,100 @@ mod tests {
         p.process(8);
         assert_eq!(&p.output[..8], &[0.3; 8]);
     }
+    #[test]
+    fn clip_gate_covers_silent_frames_preserves_preview_and_releases_on_underrun() {
+        let shared = Arc::new(AudioShared::default());
+        shared.bypass.store(true, Ordering::Relaxed);
+        let input = Arc::new(SampleQueue::new(16));
+        let monitor = Arc::new(SampleQueue::new(16));
+        let mut out = SourceProcessor::new(48_000, shared.clone(), input.clone(), monitor.clone());
+        input.push(&[0.5; 4]);
+        shared.preview.push(&[0.125; 4]);
+        shared
+            .soundboard
+            .push_with_mute(&[0.25, 0., 0.25], &[false, true, true]);
+        out.process(2);
+        assert_eq!(out.output[..2], [0.75, 0.]);
+        assert!(shared.soundboard_mutes_mic.load(Ordering::Relaxed));
+        out.process(2);
+        assert_eq!(out.output[..2], [0.25, 0.5]);
+        assert!(!shared.soundboard_mutes_mic.load(Ordering::Relaxed));
+        let mut headphones = [0.; 4];
+        assert_eq!(monitor.pop(&mut headphones), 4);
+        assert_eq!(headphones, [0.125; 4]);
+        let mut recording = [0.; 4];
+        assert_eq!(shared.recording.pop(&mut recording), 4);
+        assert_eq!(recording, [0.75, 0., 0.25, 0.5]);
+    }
+
+    #[test]
+    fn speech_under_a_silent_marked_clip_never_enters_the_echo_delay() {
+        use voice_core::{EFFECT_COUNT, EffectKind};
+        let shared = Arc::new(AudioShared::default());
+        let mut mix = [0.; EFFECT_COUNT];
+        mix[EffectKind::Echo as usize] = 1.;
+        shared.dsp.store(voice_core::DspSettings {
+            echo_mix: 1.,
+            echo_feedback: 0.,
+            echo_delay_ms: 40.,
+            effect_mix: mix,
+            ..Default::default()
+        });
+        let input = Arc::new(SampleQueue::new(1024));
+        let mut out = SourceProcessor::new(
+            48_000,
+            shared.clone(),
+            input.clone(),
+            Arc::new(SampleQueue::new(1024)),
+        );
+        const BLOCK: usize = 256;
+        input.push(&[0.75; BLOCK]);
+        shared
+            .soundboard
+            .push_with_mute(&[0.; BLOCK], &[true; BLOCK]);
+        out.process(BLOCK);
+        assert!(out.output[..BLOCK].iter().all(|s| *s == 0.));
+        for _ in 0..30 {
+            out.process(BLOCK);
+            assert!(out.output[..BLOCK].iter().all(|s| *s == 0.));
+        }
+    }
+
+    #[test]
+    fn clip_muted_capture_stays_silent_when_drained_after_the_clip() {
+        let shared = Arc::new(AudioShared::default());
+        shared.bypass.store(true, Ordering::Relaxed);
+        let input = Arc::new(SampleQueue::new(16));
+        let mut capture = Capture {
+            shared: shared.clone(),
+            queue: input.clone(),
+            scratch: vec![0.; MAX_BLOCK].into_boxed_slice(),
+        };
+        let mut output = SourceProcessor::new(
+            48_000,
+            shared.clone(),
+            input.clone(),
+            Arc::new(SampleQueue::new(16)),
+        );
+        shared.soundboard.push_with_mute(&[0.25; 2], &[true; 2]);
+        output.process(2);
+        assert_eq!(output.output[..2], [0.25; 2]);
+
+        // An empty callback hasn't consumed a new mute marker.
+        assert_eq!(output.render(&mut [], 2), 0);
+        assert!(shared.soundboard_mutes_mic.load(Ordering::Relaxed));
+        // The input device delivers four frames before the final mixer callback releases mute.
+        capture.ingest(&0.75f32.to_le_bytes().repeat(4));
+        assert_eq!(input.len(), 4);
+        output.process(2);
+        assert_eq!(output.output[..2], [0.; 2]);
+        assert!(!shared.soundboard_mutes_mic.load(Ordering::Relaxed));
+
+        capture.ingest(&0.375f32.to_le_bytes().repeat(2));
+        output.process(4);
+        assert_eq!(output.output[..4], [0., 0., 0.375, 0.375]);
+    }
+
     #[test]
     fn microphone_mute_keeps_queued_and_captured_voice_out_of_future_output() {
         use voice_core::{EFFECT_COUNT, EffectKind};

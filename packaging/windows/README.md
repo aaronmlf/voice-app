@@ -1,4 +1,38 @@
-# Voice App windows-v0.1.0-alpha.6 — Windows experimental
+# Voice App windows-v0.1.0-alpha.7 — Windows experimental
+
+Abra **⋮** no cartão de um som para escolher o que acontece ao tocá-lo.
+
+- **Silenciar microfone durante o som** mantém a voz silenciada enquanto
+  algum clipe marcado toca na chamada. Ao terminar ou parar o último, volta
+  a valer sua escolha de mute manual.
+- **Parar os outros sons** encerra os outros clipes ativos da chamada quando
+  o clipe marcado começa. A pré-escuta continua nos fones. Pré-escutar esse
+  clipe também preserva os sons em andamento na chamada.
+
+As preferências ficam na biblioteca local e começam desmarcadas para os sons
+existentes. O catálogo inclui 12 vozes embutidas e 18 receitas com retratos.
+Os atalhos globais pelo portal KDE, os modos de segurar a tecla e a opção
+**Tocar / pausar** no cartão pertencem à interface Linux.
+
+## Instalação e áudio
+
+Confira o ZIP com `Get-FileHash -Algorithm SHA256` e compare o resultado
+com `SHA256SUMS.txt`. Extraia o pacote e abra `voice-app.exe`.
+O pacote x64 tem como alvo Windows 10/11 e os executáveis são experimentais
+e sem assinatura.
+
+Para enviar o áudio ao Discord ou a um gravador, instale o VB-CABLE base
+x64 separadamente. No Voice App, selecione **CABLE Input** como saída virtual.
+No aplicativo de destino, escolha **CABLE Output** como entrada. A pré-escuta
+usa os fones físicos selecionados no Voice App. [VB-CABLE oficial](https://vb-audio.com/Cable/)
+
+A aceitação dos novos controles em chamada ou gravação com microfone físico
+e VB-CABLE instalado no Windows permanece pendente. A cobertura do Wine se
+limita aos comandos offline e ao comportamento de segurança.
+
+## Notas das versões anteriores
+
+### Voice App windows-v0.1.0-alpha.6 — Windows experimental
 
 **Monster** and **Broadcast** (Monstro and Locução) have new default portraits.
 Existing personal pictures keep their place. Choose **Imagem → Restaurar imagem

@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use voice_core::{AudioConfig, DspSettings, RecordingSource};
 
+pub const MAX_VOICE_HOLDS: usize = 16;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     #[serde(default)]
@@ -50,6 +52,18 @@ pub enum Command {
     SelectPreset {
         id: String,
     },
+    /// Temporarily use a preset until this press ends or its lease expires.
+    BeginVoiceHold {
+        token: String,
+        id: String,
+    },
+    EndVoiceHold {
+        token: String,
+    },
+    /// Extend existing presses only. Superseded or expired presses stay inactive.
+    RenewVoiceHolds {
+        tokens: Vec<String>,
+    },
     SavePreset {
         id: String,
         name: String,
@@ -80,6 +94,14 @@ pub enum Command {
         end_seconds: f64,
         name: String,
     },
+    SetClipMuteMic {
+        id: String,
+        enabled: bool,
+    },
+    SetClipStopOtherSounds {
+        id: String,
+        enabled: bool,
+    },
     /// Remove only this library entry; source and managed audio files are retained.
     RemoveClip {
         id: String,
@@ -90,6 +112,26 @@ pub enum Command {
         looped: bool,
         overlap: bool,
         gain: f32,
+    },
+    /// Start, pause, or resume the independent per-clip transport on the call bus.
+    ToggleSoundPause {
+        id: String,
+        #[serde(default)]
+        looped: bool,
+    },
+    StopPausableSound {
+        id: String,
+    },
+    /// Start one independently releasable loop in the call mix.
+    BeginSoundHold {
+        token: String,
+        id: String,
+    },
+    EndSoundHold {
+        token: String,
+    },
+    RenewSoundHolds {
+        tokens: Vec<String>,
     },
     StopSounds,
     StartDesktopCapture {

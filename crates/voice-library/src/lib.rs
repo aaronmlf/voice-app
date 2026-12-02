@@ -7,8 +7,8 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as DecodeError;
@@ -24,6 +24,8 @@ pub use artwork::{MAX_PRESET_IMAGE_BYTES, PRESET_IMAGE_SIDE, PresetImage};
 pub use catalog::catalog_thumbnail;
 
 pub const MAX_PLAYING_CLIPS: usize = 16;
+// Reserve a bookmark for each managed play, even when every other play is paused.
+pub const MAX_PAUSABLE_CLIPS: usize = 16;
 pub const DEFAULT_BOARD_ID: &str = "default";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -47,6 +49,19 @@ impl Preset {
         validate_name(&self.name)?;
         self.settings.validate().map_err(anyhow::Error::msg)
     }
+
+    fn from_row(row: &rusqlite::Row<'_>) -> Result<Self> {
+        let id: String = row.get(0)?;
+        let preset = Self {
+            original: row.get::<_, bool>(3)? || id.starts_with("builtin."),
+            id,
+            name: row.get(1)?,
+            settings: serde_json::from_str(&row.get::<_, String>(2)?)
+                .context("corrupt preset settings in library")?,
+        };
+        preset.validate()?;
+        Ok(preset)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -64,6 +79,10 @@ pub struct Clip {
     /// Mono frames at 48 kHz; also the number of samples.
     pub frames: u64,
     pub duration_seconds: f64,
+    #[serde(default)]
+    pub mute_mic: bool,
+    #[serde(default)]
+    pub stop_other_sounds: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -130,6 +149,10 @@ impl Library {
              CREATE TABLE IF NOT EXISTS clips(
                  id TEXT PRIMARY KEY, board_id TEXT NOT NULL REFERENCES boards(id),
                  name TEXT NOT NULL, file_name TEXT NOT NULL, frames INTEGER NOT NULL CHECK(frames>0));
+             CREATE TABLE IF NOT EXISTS clip_mic_mutes(
+                 clip_id TEXT PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE);
+             CREATE TABLE IF NOT EXISTS clip_stops_others(
+                 clip_id TEXT PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE);
              INSERT OR IGNORE INTO boards(id,name) VALUES('default','My soundboard');
              PRAGMA user_version=1;
              COMMIT;",
@@ -167,29 +190,24 @@ impl Library {
                 FROM presets p LEFT JOIN preset_origins o ON o.preset_id=p.id
                 ORDER BY p.name,p.id",
         )?;
-        let rows = query.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, bool>(3)?,
-            ))
-        })?;
+        let mut rows = query.query([])?;
         let mut presets = Vec::new();
-        for row in rows {
-            let (id, name, settings, original) = row?;
-            let original = original || id.starts_with("builtin.");
-            let preset = Preset {
-                original,
-                id,
-                name,
-                settings: serde_json::from_str(&settings)
-                    .context("corrupt preset settings in library")?,
-            };
-            preset.validate()?;
-            presets.push(preset);
+        while let Some(row) = rows.next()? {
+            presets.push(Preset::from_row(row)?);
         }
         Ok(presets)
+    }
+
+    pub fn preset(&self, id: &str) -> Result<Preset> {
+        let mut query = self.db.prepare_cached(
+            "SELECT p.id,p.name,p.settings,COALESCE(o.original,0)
+             FROM presets p LEFT JOIN preset_origins o ON o.preset_id=p.id WHERE p.id=?1",
+        )?;
+        let mut rows = query.query([id])?;
+        Preset::from_row(
+            rows.next()?
+                .with_context(|| format!("unknown preset: {id}"))?,
+        )
     }
 
     /// Saving a definition preserves its existing local collection membership.
@@ -307,7 +325,12 @@ impl Library {
     }
 
     pub fn clips(&self, board_id: &str) -> Result<Vec<Clip>> {
-        let mut query = self.db.prepare("SELECT id,board_id,name,file_name,frames FROM clips WHERE board_id=?1 ORDER BY name,id")?;
+        let mut query = self.db.prepare(
+            "SELECT id,board_id,name,file_name,frames,
+                 EXISTS(SELECT 1 FROM clip_mic_mutes WHERE clip_id=clips.id),
+                 EXISTS(SELECT 1 FROM clip_stops_others WHERE clip_id=clips.id)
+             FROM clips WHERE board_id=?1 ORDER BY name,id",
+        )?;
         let rows = query
             .query_map([board_id], clip_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -319,12 +342,47 @@ impl Library {
         let row = self
             .db
             .query_row(
-                "SELECT id,board_id,name,file_name,frames FROM clips WHERE id=?1",
+                "SELECT id,board_id,name,file_name,frames,
+                 EXISTS(SELECT 1 FROM clip_mic_mutes WHERE clip_id=clips.id),
+                 EXISTS(SELECT 1 FROM clip_stops_others WHERE clip_id=clips.id)
+             FROM clips WHERE id=?1",
                 [id],
                 clip_row,
             )
             .context("clip not found")?;
         self.finish_clip(row)
+    }
+
+    pub fn set_clip_mute_mic(&self, id: &str, enabled: bool) -> Result<Clip> {
+        let tx = self.db.unchecked_transaction()?;
+        let mut clip = self.clip(id)?;
+        if enabled {
+            tx.execute(
+                "INSERT INTO clip_mic_mutes(clip_id) VALUES(?1) ON CONFLICT DO NOTHING",
+                [id],
+            )?;
+        } else {
+            tx.execute("DELETE FROM clip_mic_mutes WHERE clip_id=?1", [id])?;
+        }
+        tx.commit()?;
+        clip.mute_mic = enabled;
+        Ok(clip)
+    }
+
+    pub fn set_clip_stop_other_sounds(&self, id: &str, enabled: bool) -> Result<Clip> {
+        let tx = self.db.unchecked_transaction()?;
+        let mut clip = self.clip(id)?;
+        if enabled {
+            tx.execute(
+                "INSERT INTO clip_stops_others(clip_id) VALUES(?1) ON CONFLICT DO NOTHING",
+                [id],
+            )?;
+        } else {
+            tx.execute("DELETE FROM clip_stops_others WHERE clip_id=?1", [id])?;
+        }
+        tx.commit()?;
+        clip.stop_other_sounds = enabled;
+        Ok(clip)
     }
 
     /// Remove a soundboard entry, keeping both its original source and normalized
@@ -340,7 +398,7 @@ impl Library {
     }
 
     fn finish_clip(&self, row: ClipRow) -> Result<Clip> {
-        let (id, board_id, name, file_name, frames) = row;
+        let (id, board_id, name, file_name, frames, mute_mic, stop_other_sounds) = row;
         validate_id(&id)?;
         ensure!(
             file_name == format!("{id}.wav"),
@@ -355,6 +413,8 @@ impl Library {
             path: self.root.join("clips").join(file_name),
             frames,
             duration_seconds: frames as f64 / SAMPLE_RATE as f64,
+            mute_mic,
+            stop_other_sounds,
         })
     }
 
@@ -419,10 +479,12 @@ impl Library {
             path,
             frames: samples.len() as u64,
             duration_seconds: samples.len() as f64 / SAMPLE_RATE as f64,
+            mute_mic: false,
+            stop_other_sounds: false,
         })
     }
 
-    pub fn load_clip(&self, id: &str) -> Result<Arc<Vec<f32>>> {
+    pub fn load_clip(&self, id: &str) -> Result<Arc<ClipAudio>> {
         let clip = self.clip(id)?;
         // Normalized float WAV is larger than a compressed source of equal duration.
         let samples = decode_audio(
@@ -436,7 +498,9 @@ impl Library {
             samples.len() as u64 == clip.frames,
             "clip audio does not match its metadata"
         );
-        Ok(Arc::new(samples))
+        let audio = ClipAudio::new(samples, clip.mute_mic);
+        audio.set_stop_other_sounds(clip.stop_other_sounds);
+        Ok(Arc::new(audio))
     }
 
     /// Creates a trimmed copy, preserving the original clip. Times are seconds, end-exclusive.
@@ -468,7 +532,7 @@ impl Library {
     }
 }
 
-type ClipRow = (String, String, String, String, i64);
+type ClipRow = (String, String, String, String, i64, bool, bool);
 fn clip_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRow> {
     Ok((
         row.get(0)?,
@@ -476,6 +540,8 @@ fn clip_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipRow> {
         row.get(2)?,
         row.get(3)?,
         row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
     ))
 }
 fn validate_id(id: &str) -> Result<()> {
@@ -802,30 +868,97 @@ fn finite(v: f32) -> f32 {
     }
 }
 
+/// Active plays of the same file share PCM and the current per-clip preference.
+pub struct ClipAudio {
+    samples: Vec<f32>,
+    mute_mic: AtomicBool,
+    stop_other_sounds: AtomicBool,
+}
+
+impl ClipAudio {
+    pub fn new(samples: Vec<f32>, mute_mic: bool) -> Self {
+        Self {
+            samples,
+            mute_mic: AtomicBool::new(mute_mic),
+            stop_other_sounds: AtomicBool::new(false),
+        }
+    }
+    pub fn set_stop_other_sounds(&self, enabled: bool) {
+        self.stop_other_sounds.store(enabled, Ordering::Relaxed);
+    }
+    pub fn set_mute_mic(&self, enabled: bool) {
+        self.mute_mic.store(enabled, Ordering::Relaxed);
+    }
+}
+
+impl std::ops::Deref for ClipAudio {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        &self.samples
+    }
+}
+
 struct PlayingClip {
     id: String,
-    pcm: Arc<Vec<f32>>,
+    pcm: Arc<ClipAudio>,
     position: usize,
     gain: f32,
     looped: bool,
+    kind: PlaybackKind,
+}
+
+enum PlaybackKind {
+    Manual,
+    Held(SoundHold),
+    Pausable,
+}
+
+struct PausedClip {
+    id: String,
+    position: usize,
+    looped: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundPlaybackState {
+    Playing,
+    Paused,
+}
+
+struct SoundHold {
+    token: String,
+    expires: Instant,
 }
 
 /// Bounded polyphonic mixer for the engine worker, not a real-time callback.
 /// `process` replaces output with the sum (clamped to [-1,1]); finished voices are released here.
 #[derive(Default)]
 pub struct Mixer {
+    preview: bool,
     voices: Vec<PlayingClip>,
+    paused: Vec<PausedClip>,
+    pausable_changed: bool,
 }
 impl Mixer {
     pub fn new() -> Self {
         Self {
             voices: Vec::with_capacity(MAX_PLAYING_CLIPS),
+            ..Self::default()
         }
     }
+    /// Headphone auditions never interrupt another play.
+    pub fn preview() -> Self {
+        Self {
+            preview: true,
+            ..Self::new()
+        }
+    }
+
     pub fn play(
         &mut self,
         id: &str,
-        pcm: Arc<Vec<f32>>,
+        pcm: Arc<ClipAudio>,
         gain: f32,
         looped: bool,
         overlap: bool,
@@ -835,34 +968,231 @@ impl Mixer {
             gain.is_finite() && (0.0..=4.0).contains(&gain),
             "gain must be finite and between 0 and 4"
         );
-        if !overlap {
-            self.stop(id);
+        self.push_clip(
+            PlayingClip {
+                id: id.into(),
+                pcm,
+                position: 0,
+                gain,
+                looped,
+                kind: PlaybackKind::Manual,
+            },
+            !overlap,
+        )
+    }
+
+    pub fn play_held(
+        &mut self,
+        id: &str,
+        token: &str,
+        pcm: Arc<ClipAudio>,
+        expires: Instant,
+    ) -> Result<()> {
+        ensure!(!pcm.is_empty(), "cannot play empty clip");
+        for voice in &mut self.voices {
+            if let PlaybackKind::Held(hold) = &mut voice.kind
+                && hold.token == token
+            {
+                ensure!(voice.id == id, "sound hold token already in use");
+                hold.expires = expires;
+                return Ok(());
+            }
         }
+        self.push_clip(
+            PlayingClip {
+                id: id.into(),
+                pcm,
+                position: 0,
+                gain: 1.0,
+                looped: true,
+                kind: PlaybackKind::Held(SoundHold {
+                    token: token.into(),
+                    expires,
+                }),
+            },
+            false,
+        )
+    }
+
+    /// A cache miss is handled on the control thread. None as the return value
+    /// requests PCM without changing a bookmark or creating a new play.
+    pub fn toggle_pausable(
+        &mut self,
+        id: &str,
+        looped: bool,
+        pcm: Option<Arc<ClipAudio>>,
+    ) -> Result<Option<SoundPlaybackState>> {
+        if let Some(index) = self
+            .voices
+            .iter()
+            .position(|v| v.id == id && matches!(v.kind, PlaybackKind::Pausable))
+        {
+            let play = self.voices.remove(index);
+            self.paused.push(PausedClip {
+                id: play.id,
+                position: play.position,
+                looped: play.looped,
+            });
+            self.pausable_changed = true;
+            return Ok(Some(SoundPlaybackState::Paused));
+        }
+        let bookmark = self.paused.iter().position(|clip| clip.id == id);
+        // A stopped clip can replace active plays, but cannot evict paused bookmarks.
+        if bookmark.is_none() {
+            ensure!(
+                self.paused.len() < MAX_PAUSABLE_CLIPS,
+                "maximum of {MAX_PAUSABLE_CLIPS} pausable clips reached"
+            );
+        }
+        let Some(pcm) = pcm else { return Ok(None) };
+        ensure!(!pcm.is_empty(), "cannot play empty clip");
+        let (position, looped) = bookmark.map_or((0, looped), |index| {
+            let saved = &self.paused[index];
+            (saved.position, saved.looped)
+        });
         ensure!(
-            self.voices.len() < MAX_PLAYING_CLIPS,
+            position < pcm.len() || (looped && position == pcm.len()),
+            "clip no longer contains its saved position"
+        );
+        self.push_clip(
+            PlayingClip {
+                id: id.into(),
+                pcm,
+                position,
+                looped,
+                gain: 1.0,
+                kind: PlaybackKind::Pausable,
+            },
+            false,
+        )?;
+        if let Some(index) = bookmark {
+            self.paused.swap_remove(index);
+        }
+        self.pausable_changed = true;
+        Ok(Some(SoundPlaybackState::Playing))
+    }
+
+    pub fn stop_pausable(&mut self, id: &str) {
+        let before = self.voices.len() + self.paused.len();
+        self.voices
+            .retain(|v| v.id != id || !matches!(v.kind, PlaybackKind::Pausable));
+        self.paused.retain(|v| v.id != id);
+        self.pausable_changed |= self.voices.len() + self.paused.len() != before;
+    }
+
+    pub fn take_pausable_changed(&mut self) -> bool {
+        std::mem::take(&mut self.pausable_changed)
+    }
+
+    pub fn pausable_states(&self) -> impl Iterator<Item = (&str, SoundPlaybackState)> {
+        self.voices
+            .iter()
+            .filter(|v| matches!(v.kind, PlaybackKind::Pausable))
+            .map(|v| (v.id.as_str(), SoundPlaybackState::Playing))
+            .chain(
+                self.paused
+                    .iter()
+                    .map(|v| (v.id.as_str(), SoundPlaybackState::Paused)),
+            )
+    }
+
+    fn push_clip(&mut self, clip: PlayingClip, restart_manual: bool) -> Result<()> {
+        let stop_others = !self.preview && clip.pcm.stop_other_sounds.load(Ordering::Relaxed);
+        let keep = |voice: &PlayingClip| {
+            if voice.id == clip.id {
+                !(restart_manual && matches!(voice.kind, PlaybackKind::Manual))
+            } else {
+                !stop_others
+            }
+        };
+        // Check the resulting limits before interrupting anyone. A flagged clip
+        // can take a slot in a full mixer if another clip is going to vacate it.
+        ensure!(
+            self.voices.len() < MAX_PLAYING_CLIPS || self.voices.iter().any(|v| !keep(v)),
             "maximum of {MAX_PLAYING_CLIPS} simultaneous clips reached"
         );
-        self.voices.push(PlayingClip {
-            id: id.into(),
-            pcm,
-            position: 0,
-            gain,
-            looped,
-        });
+        if matches!(clip.kind, PlaybackKind::Pausable)
+            && !self.paused.iter().any(|p| p.id == clip.id)
+        {
+            let retained = self
+                .voices
+                .iter()
+                .filter(|v| keep(v) && matches!(v.kind, PlaybackKind::Pausable))
+                .count();
+            ensure!(
+                retained + self.paused.len() < MAX_PAUSABLE_CLIPS,
+                "maximum of {MAX_PAUSABLE_CLIPS} pausable clips reached"
+            );
+        }
+        if restart_manual || stop_others {
+            self.voices.retain(|voice| {
+                let retain = keep(voice);
+                self.pausable_changed |= !retain && matches!(voice.kind, PlaybackKind::Pausable);
+                retain
+            });
+        }
+        self.voices.push(clip);
         Ok(())
     }
+
+    pub fn stop_held(&mut self, token: &str) -> bool {
+        let before = self.voices.len();
+        self.voices.retain(
+            |voice| !matches!(&voice.kind, PlaybackKind::Held(hold) if hold.token == token),
+        );
+        self.voices.len() != before
+    }
+
+    pub fn renew_held(&mut self, tokens: &[String], expires: Instant) -> usize {
+        let mut count = 0;
+        for voice in &mut self.voices {
+            if let PlaybackKind::Held(hold) = &mut voice.kind
+                && tokens.contains(&hold.token)
+            {
+                hold.expires = expires;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn expire_held(&mut self, now: Instant) {
+        self.voices.retain(
+            |voice| !matches!(&voice.kind, PlaybackKind::Held(hold) if hold.expires <= now),
+        );
+    }
+
     pub fn stop(&mut self, id: &str) {
+        self.stop_pausable(id);
         self.voices.retain(|v| v.id != id);
     }
     pub fn stop_all(&mut self) {
+        self.pausable_changed |= !self.paused.is_empty()
+            || self
+                .voices
+                .iter()
+                .any(|v| matches!(v.kind, PlaybackKind::Pausable));
         self.voices.clear();
+        self.paused.clear();
     }
     pub fn active_count(&self) -> usize {
         self.voices.len()
     }
-    pub fn process(&mut self, output: &mut [f32]) {
+    /// Returns the length of the leading span covered by at least one mic-muting
+    /// clip. Every current playing voice starts this block at frame zero, so their
+    /// union has no gaps, even when several clips end at different frames.
+    pub fn process(&mut self, output: &mut [f32]) -> usize {
+        let mut mute_frames = 0;
         output.fill(0.0);
         for voice in &mut self.voices {
+            if voice.pcm.mute_mic.load(Ordering::Relaxed) {
+                let frames = if voice.looped {
+                    output.len()
+                } else {
+                    output.len().min(voice.pcm.len() - voice.position)
+                };
+                mute_frames = mute_frames.max(frames);
+            }
             for sample in output.iter_mut() {
                 if voice.position == voice.pcm.len() {
                     if voice.looped {
@@ -875,10 +1205,15 @@ impl Mixer {
                 voice.position += 1;
             }
         }
-        self.voices.retain(|v| v.looped || v.position < v.pcm.len());
+        self.voices.retain(|v| {
+            let finished = !v.looped && v.position == v.pcm.len();
+            self.pausable_changed |= finished && matches!(v.kind, PlaybackKind::Pausable);
+            !finished
+        });
         for sample in output {
             *sample = finite(*sample);
         }
+        mute_frames
     }
 }
 
@@ -1010,12 +1345,64 @@ mod tests {
     }
 
     #[test]
+    fn existing_soundboard_adds_independent_playback_options_without_rewriting_clips() -> Result<()>
+    {
+        let temp = Temp::new();
+        let root = &temp.0;
+        {
+            let old = Connection::open(root.join("library.sqlite3"))?;
+            old.execute_batch("CREATE TABLE boards(id TEXT PRIMARY KEY, name TEXT NOT NULL);
+                CREATE TABLE clips(id TEXT PRIMARY KEY, board_id TEXT NOT NULL REFERENCES boards(id),
+                name TEXT NOT NULL, file_name TEXT NOT NULL, frames INTEGER NOT NULL CHECK(frames>0));
+                INSERT INTO boards VALUES('existing', 'Existing board');
+                INSERT INTO clips VALUES('old', 'existing', 'Old clip', 'old.wav', 3);
+                PRAGMA user_version=1;")?;
+        }
+        let library = Library::open(root)?;
+        let old = library.clip("old")?;
+        assert!(!old.mute_mic && !old.stop_other_sounds);
+        let mut old_response = serde_json::to_value(&old)?;
+        old_response.as_object_mut().unwrap().remove("mute_mic");
+        old_response
+            .as_object_mut()
+            .unwrap()
+            .remove("stop_other_sounds");
+        assert_eq!(serde_json::from_value::<Clip>(old_response)?, old);
+        let enabled = library.set_clip_mute_mic("old", true)?;
+        assert_eq!(
+            enabled,
+            Clip {
+                mute_mic: true,
+                ..old.clone()
+            }
+        );
+        let both = library.set_clip_stop_other_sounds("old", true)?;
+        assert!(both.stop_other_sounds && both.mute_mic);
+        drop(library);
+        let library = Library::open(root)?;
+        assert_eq!(library.clips("existing")?, vec![both]);
+        assert!(library.set_clip_stop_other_sounds("unknown", true).is_err());
+        assert_eq!(library.set_clip_stop_other_sounds("old", false)?, enabled);
+        assert!(library.set_clip_mute_mic("unknown", true).is_err());
+        assert_eq!(library.set_clip_mute_mic("old", false)?, old);
+        library.set_clip_mute_mic("old", true)?;
+        library.set_clip_stop_other_sounds("old", true)?;
+        library.remove_clip("old")?;
+        let remaining: i64 =
+            library
+                .db
+                .query_row("SELECT (SELECT count(*) FROM clip_mic_mutes) + (SELECT count(*) FROM clip_stops_others)", [], |row| row.get(0))?;
+        assert_eq!(remaining, 0);
+        Ok(())
+    }
+
+    #[test]
     fn clip_metadata_checks_signed_sqlite_frame_counts() -> Result<()> {
         let temp = Temp::new();
         let library = Library::open(&temp.0.join("library"))?;
         for frames in [-1_i64, 0, 1, i64::MAX] {
             let row = library.db.query_row(
-                "SELECT 'clip.test', 'default', 'test', 'clip.test.wav', ?1",
+                "SELECT 'clip.test', 'default', 'test', 'clip.test.wav', ?1, 0, 0",
                 [frames],
                 clip_row,
             )?;
@@ -1555,9 +1942,280 @@ mod tests {
     }
 
     #[test]
+    fn mic_mute_covers_only_frames_of_flagged_plays_and_counts_silence() -> Result<()> {
+        let mut mix = Mixer::new();
+        let quiet = Arc::new(ClipAudio::new(vec![0.; 3], true));
+        let long = Arc::new(ClipAudio::new(vec![0.25; 5], true));
+        let unmarked = Arc::new(ClipAudio::new(vec![0.125], false));
+        let mut block = [0.; 4];
+        mix.play("unmarked", unmarked, 1., true, true)?;
+        mix.toggle_pausable("quiet", false, Some(quiet.clone()))?;
+        mix.play("long", long.clone(), 1., false, true)?;
+        assert_eq!(mix.process(&mut block[..2]), 2);
+        mix.toggle_pausable("quiet", false, None)?; // long still has three frames
+        assert_eq!(mix.process(&mut block), 3);
+        assert_eq!(block, [0.375, 0.375, 0.375, 0.125]);
+        assert_eq!(mix.process(&mut block), 0);
+        mix.toggle_pausable("quiet", false, Some(quiet.clone()))?;
+        assert_eq!(mix.process(&mut block), 1); // silent last frame still mutes
+        let now = Instant::now();
+        mix.play_held(
+            "quiet",
+            "key",
+            quiet,
+            now + std::time::Duration::from_secs(2),
+        )?;
+        mix.play("long", long.clone(), 1., true, true)?;
+        long.set_mute_mic(false); // updates the running loop
+        assert_eq!(mix.process(&mut block), block.len()); // held play still mutes
+        assert!(mix.stop_held("key"));
+        assert_eq!(mix.process(&mut block), 0);
+        long.set_mute_mic(true);
+        assert_eq!(mix.process(&mut block), block.len());
+        mix.stop_all();
+        assert_eq!(mix.process(&mut block), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn stop_others_replaces_different_clips_on_a_full_call_and_never_in_preview() -> Result<()> {
+        let marked = Arc::new(ClipAudio::new(vec![0.125; 8], false));
+        let other = Arc::new(ClipAudio::new(vec![0.25; 8], true));
+        let mut call = Mixer::new();
+        let mut preview = Mixer::preview();
+        call.play("marked", marked.clone(), 1., true, true)?;
+        for _ in 1..MAX_PLAYING_CLIPS {
+            call.play("other", other.clone(), 1., true, true)?;
+        }
+        preview.play("other", other, 1., true, true)?;
+        marked.set_stop_other_sounds(true);
+        assert_eq!(call.active_count(), MAX_PLAYING_CLIPS);
+        assert!(
+            call.play("marked", marked.clone(), f32::NAN, true, true)
+                .is_err()
+        );
+        assert_eq!(call.active_count(), MAX_PLAYING_CLIPS);
+
+        call.play("marked", marked.clone(), 1., true, true)?;
+        preview.play("marked", marked.clone(), 1., true, true)?;
+        let mut block = [0.; 2];
+        assert_eq!(call.process(&mut block), 0); // stopped clip no longer mutes the mic
+        assert_eq!(block, [0.25; 2]); // both instances of "marked"
+        preview.process(&mut block);
+        assert_eq!(block, [0.375; 2]);
+        call.play("marked", marked, 1., true, false)?;
+        assert_eq!(call.active_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn held_press_and_pausable_restart_stop_others_only_on_successful_starts() -> Result<()> {
+        use SoundPlaybackState::{Paused, Playing};
+        let marked = Arc::new(ClipAudio::new(vec![0.0625, 0.125, 0.25], false));
+        let other = Arc::new(ClipAudio::new(vec![0.125; 3], false));
+        marked.set_stop_other_sounds(true);
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        let mut mix = Mixer::new();
+        mix.toggle_pausable("bookmark", true, Some(other.clone()))?;
+        mix.toggle_pausable("bookmark", true, None)?;
+        mix.toggle_pausable("other", true, Some(other.clone()))?;
+        mix.take_pausable_changed();
+        mix.play_held("marked", "press", marked.clone(), until)?;
+        assert!(mix.take_pausable_changed());
+        assert_eq!(
+            mix.pausable_states().collect::<Vec<_>>(),
+            [("bookmark", Paused)]
+        );
+        mix.play("background", other.clone(), 1., true, true)?;
+        mix.play_held("marked", "press", marked.clone(), until)?; // duplicate key-down
+        assert_eq!(mix.active_count(), 2);
+        mix.stop_held("press");
+        mix.toggle_pausable("marked", true, Some(marked.clone()))?;
+        assert_eq!(mix.active_count(), 1);
+        mix.process(&mut [0.]);
+        mix.play_held("more", "second-press", other, until)?;
+        mix.toggle_pausable("marked", true, None)?;
+        assert_eq!(mix.active_count(), 1); // pausing never interrupts the held sound
+        assert_eq!(mix.toggle_pausable("marked", false, None)?, None);
+        let invalid_pcm = Arc::new(ClipAudio::new(vec![], false));
+        invalid_pcm.set_stop_other_sounds(true);
+        assert!(
+            mix.toggle_pausable("marked", true, Some(invalid_pcm))
+                .is_err()
+        );
+        assert_eq!(mix.active_count(), 1);
+        assert_eq!(
+            mix.toggle_pausable("marked", false, Some(marked))?,
+            Some(Playing)
+        );
+        let mut one = [0.];
+        mix.process(&mut one);
+        assert_eq!(one, [0.125]); // same saved frame and no held sound
+        assert!(!mix.stop_held("second-press"));
+        assert!(mix.pausable_states().any(|p| p == ("bookmark", Paused)));
+        Ok(())
+    }
+
+    #[test]
+    fn marked_pausable_play_reclaims_active_slots_but_never_discards_bookmarks() -> Result<()> {
+        let other = Arc::new(ClipAudio::new(vec![0.; 2], false));
+        let marked = Arc::new(ClipAudio::new(vec![0.; 2], false));
+        marked.set_stop_other_sounds(true);
+        let mut mix = Mixer::new();
+        for i in 0..MAX_PAUSABLE_CLIPS {
+            mix.toggle_pausable(&i.to_string(), true, Some(other.clone()))?;
+        }
+        assert_eq!(mix.active_count(), MAX_PLAYING_CLIPS);
+        mix.toggle_pausable("marked", true, Some(marked.clone()))?;
+        assert_eq!(mix.pausable_states().count(), 1);
+        mix.stop_all();
+        for i in 0..MAX_PAUSABLE_CLIPS {
+            let id = i.to_string();
+            mix.toggle_pausable(&id, true, Some(other.clone()))?;
+            mix.toggle_pausable(&id, true, None)?;
+        }
+        mix.play("background", other, 1., true, true)?;
+        assert!(mix.toggle_pausable("marked", true, Some(marked)).is_err());
+        assert_eq!(mix.active_count(), 1);
+        assert_eq!(mix.pausable_states().count(), MAX_PAUSABLE_CLIPS);
+        Ok(())
+    }
+
+    #[test]
+    fn pausable_play_releases_pcm_resumes_at_next_sample_and_restarts_after_eof() -> Result<()> {
+        use SoundPlaybackState::{Paused, Playing};
+        let mut mix = Mixer::new();
+        let samples = [0.125, 0.25, 0.375, 0.5];
+        let pcm = Arc::new(ClipAudio::new(samples.to_vec(), false));
+        let weak = Arc::downgrade(&pcm);
+        assert_eq!(mix.toggle_pausable("a", false, Some(pcm))?, Some(Playing));
+        let mut pair = [0.0; 2];
+        mix.process(&mut pair);
+        assert_eq!(pair, samples[..2]);
+        assert_eq!(mix.toggle_pausable("a", true, None)?, Some(Paused));
+        assert!(weak.upgrade().is_none());
+        assert_eq!(mix.active_count(), 0);
+        mix.process(&mut pair);
+        assert_eq!(pair, [0.0; 2]);
+        assert_eq!(mix.toggle_pausable("a", true, None)?, None);
+        assert!(
+            mix.toggle_pausable("a", true, Some(Arc::new(ClipAudio::new(vec![0.0], false))))
+                .is_err()
+        );
+        let pcm = Arc::new(ClipAudio::new(samples.to_vec(), false));
+        assert_eq!(mix.pausable_states().collect::<Vec<_>>(), [("a", Paused)]);
+        assert_eq!(
+            mix.toggle_pausable("a", true, Some(pcm.clone()))?,
+            Some(Playing)
+        );
+        mix.process(&mut pair);
+        assert_eq!(pair, samples[2..]);
+        assert_eq!(mix.pausable_states().count(), 0);
+        assert_eq!(
+            mix.toggle_pausable("a", true, Some(pcm.clone()))?,
+            Some(Playing)
+        );
+        let mut whole = [0.0; 4];
+        mix.process(&mut whole);
+        assert_eq!(whole, samples);
+        assert_eq!(mix.toggle_pausable("a", false, None)?, Some(Paused));
+        assert_eq!(mix.toggle_pausable("a", false, Some(pcm))?, Some(Playing));
+        mix.process(&mut pair);
+        assert_eq!(pair, samples[..2]); // Loop flag survived pause at the boundary.
+        Ok(())
+    }
+
+    #[test]
+    fn paused_bookmarks_and_active_voices_have_independent_bounds() -> Result<()> {
+        let mut mix = Mixer::new();
+        let pcm = Arc::new(ClipAudio::new(vec![0.125; 8], false));
+        for i in 0..MAX_PAUSABLE_CLIPS {
+            let id = i.to_string();
+            mix.toggle_pausable(&id, false, Some(pcm.clone()))?;
+            mix.toggle_pausable(&id, false, None)?;
+        }
+        assert!(mix.toggle_pausable("extra", false, None).is_err());
+        for _ in 0..MAX_PLAYING_CLIPS {
+            mix.play("manual", pcm.clone(), 1.0, true, true)?;
+        }
+        assert!(mix.toggle_pausable("0", false, Some(pcm.clone())).is_err());
+        assert_eq!(mix.pausable_states().count(), MAX_PAUSABLE_CLIPS);
+        mix.stop("manual");
+        mix.toggle_pausable("0", false, Some(pcm.clone()))?;
+        mix.stop_pausable("0");
+        mix.toggle_pausable("extra", true, Some(pcm))?;
+        mix.stop_all();
+        assert_eq!(mix.pausable_states().count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn releasing_one_press_preserves_other_plays_of_the_same_clip_and_their_positions() -> Result<()>
+    {
+        let mut mix = Mixer::new();
+        let pcm = Arc::new(ClipAudio::new(vec![0.125, 0.25], false));
+        let expires = Instant::now() + std::time::Duration::from_secs(5);
+        mix.play_held("a", "first", pcm.clone(), expires)?;
+        mix.process(&mut [0.0]);
+        mix.play_held("a", "first", pcm.clone(), expires)?;
+        assert!(
+            mix.play_held("other", "first", pcm.clone(), expires)
+                .is_err()
+        );
+        mix.play_held("a", "second", pcm.clone(), expires)?;
+        mix.play("a", pcm, 1.0, true, false)?;
+        mix.play(
+            "b",
+            Arc::new(ClipAudio::new(vec![0.03125], false)),
+            1.0,
+            true,
+            false,
+        )?;
+        let mut out = [0.0; 2];
+        mix.process(&mut out);
+        assert_eq!(out, [0.53125, 0.65625]);
+        assert!(mix.stop_held("first"));
+        assert!(!mix.stop_held("first"));
+        mix.process(&mut out);
+        assert_eq!(out, [0.28125, 0.53125]);
+        mix.stop("a");
+        assert!(!mix.stop_held("second"));
+        mix.process(&mut out);
+        assert_eq!(out, [0.03125; 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn held_loops_expire_individually_and_share_the_normal_mixer_limit() -> Result<()> {
+        let mut mix = Mixer::new();
+        let pcm = Arc::new(ClipAudio::new(vec![0.125], false));
+        let start = Instant::now();
+        let first_deadline = start + std::time::Duration::from_secs(5);
+        let second_deadline = first_deadline + std::time::Duration::from_secs(1);
+        for i in 0..MAX_PLAYING_CLIPS {
+            mix.play_held("a", &i.to_string(), pcm.clone(), first_deadline)?;
+        }
+        assert!(
+            mix.play_held("a", "extra", pcm.clone(), first_deadline)
+                .is_err()
+        );
+        assert_eq!(
+            mix.renew_held(&["0".into(), "0".into()], second_deadline),
+            1
+        );
+        mix.expire_held(first_deadline);
+        assert_eq!(mix.active_count(), 1);
+        assert_eq!(mix.renew_held(&["1".into()], second_deadline), 0);
+        mix.expire_held(second_deadline);
+        assert_eq!(mix.active_count(), 0);
+        assert_eq!(Arc::strong_count(&pcm), 1);
+        Ok(())
+    }
+
+    #[test]
     fn mixing_restart_overlap_loop_and_limit() -> Result<()> {
         let mut mixer = Mixer::new();
-        let pcm = Arc::new(vec![0.2, 0.4]);
+        let pcm = Arc::new(ClipAudio::new(vec![0.2, 0.4], false));
         mixer.play("a", pcm.clone(), 1.0, false, false)?;
         mixer.play("a", pcm.clone(), 1.0, false, false)?;
         assert_eq!(mixer.active_count(), 1);
@@ -1578,7 +2236,13 @@ mod tests {
         assert_eq!(out, [0.0; 3]);
         assert!(
             mixer
-                .play("empty", Arc::new(vec![]), 1.0, false, false)
+                .play(
+                    "empty",
+                    Arc::new(ClipAudio::new(vec![], false)),
+                    1.0,
+                    false,
+                    false
+                )
                 .is_err()
         );
         Ok(())
