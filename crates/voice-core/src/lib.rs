@@ -889,27 +889,33 @@ impl SampleQueue {
         self.len() == 0
     }
     pub fn push(&self, input: &[f32]) -> usize {
+        self.push_frames(input, |_, _| {})
+    }
+    fn push_frames(&self, input: &[f32], mut tag: impl FnMut(usize, usize)) -> usize {
         let write = self.write.load(Ordering::Relaxed);
         let read = self.read.load(Ordering::Acquire);
         let n = input
             .len()
             .min(self.capacity().saturating_sub(write.wrapping_sub(read)));
         for (i, sample) in input.iter().take(n).enumerate() {
-            self.samples[write.wrapping_add(i) & (self.samples.len() - 1)]
-                .store(sample.to_bits(), Ordering::Relaxed);
+            let slot = write.wrapping_add(i) & (self.samples.len() - 1);
+            self.samples[slot].store(sample.to_bits(), Ordering::Relaxed);
+            tag(slot, i);
         }
         self.write.store(write.wrapping_add(n), Ordering::Release);
         n
     }
     pub fn pop(&self, output: &mut [f32]) -> usize {
+        self.pop_frames(output, |_, _| {})
+    }
+    fn pop_frames(&self, output: &mut [f32], mut tag: impl FnMut(usize, usize)) -> usize {
         let read = self.read.load(Ordering::Relaxed);
         let write = self.write.load(Ordering::Acquire);
         let n = output.len().min(write.wrapping_sub(read));
         for (i, sample) in output.iter_mut().take(n).enumerate() {
-            *sample = f32::from_bits(
-                self.samples[read.wrapping_add(i) & (self.samples.len() - 1)]
-                    .load(Ordering::Relaxed),
-            );
+            let slot = read.wrapping_add(i) & (self.samples.len() - 1);
+            *sample = f32::from_bits(self.samples[slot].load(Ordering::Relaxed));
+            tag(slot, i);
         }
         self.read.store(read.wrapping_add(n), Ordering::Release);
         n
@@ -918,6 +924,62 @@ impl SampleQueue {
     pub fn discard(&self) {
         let write = self.write.load(Ordering::Acquire);
         self.read.store(write, Ordering::Release);
+    }
+}
+
+/// The PCM and its microphone gate share a single read/write cursor. This keeps
+/// them together across wraparound, short reads, overflow, and route resets.
+pub struct SoundboardQueue {
+    audio: SampleQueue,
+    mute_mic: Box<[AtomicBool]>,
+}
+
+impl SoundboardQueue {
+    pub fn new(capacity: usize) -> Self {
+        let audio = SampleQueue::new(capacity);
+        let mute_mic = (0..audio.samples.len())
+            .map(|_| AtomicBool::new(false))
+            .collect();
+        Self { audio, mute_mic }
+    }
+    pub fn push_with_mute(&self, input: &[f32], mute: &[bool]) -> usize {
+        if input.len() != mute.len() {
+            return 0;
+        }
+        self.audio.push_frames(input, |slot, index| {
+            self.mute_mic[slot].store(mute[index], Ordering::Relaxed);
+        })
+    }
+    /// Plain PCM leaves the microphone on for these frames.
+    pub fn push(&self, input: &[f32]) -> usize {
+        self.audio.push_frames(input, |slot, _| {
+            self.mute_mic[slot].store(false, Ordering::Relaxed)
+        })
+    }
+    /// Fill any underrun with silent soundboard audio and an open mic gate.
+    pub fn pop_with_mute(&self, output: &mut [f32], mute: &mut [bool]) -> usize {
+        assert_eq!(output.len(), mute.len());
+        let count = self.audio.pop_frames(output, |slot, index| {
+            mute[index] = self.mute_mic[slot].load(Ordering::Relaxed);
+        });
+        output[count..].fill(0.);
+        mute[count..].fill(false);
+        count
+    }
+    pub fn pop(&self, output: &mut [f32]) -> usize {
+        self.audio.pop(output)
+    }
+    pub fn capacity(&self) -> usize {
+        self.audio.capacity()
+    }
+    pub fn len(&self) -> usize {
+        self.audio.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.audio.is_empty()
+    }
+    pub fn discard(&self) {
+        self.audio.discard();
     }
 }
 
@@ -1052,7 +1114,8 @@ pub struct AudioShared {
     pub soundboard_gain: AtomicU32,
     pub soundboard_active: AtomicBool,
     pub preview_active: AtomicBool,
-    pub soundboard: SampleQueue,
+    pub soundboard: SoundboardQueue,
+    pub soundboard_mutes_mic: AtomicBool,
     pub preview: SampleQueue,
     pub recording: SampleQueue,
     pub metrics: AudioMetrics,
@@ -1068,7 +1131,8 @@ impl Default for AudioShared {
             soundboard_gain: AtomicU32::new(1.0_f32.to_bits()),
             soundboard_active: AtomicBool::new(false),
             preview_active: AtomicBool::new(false),
-            soundboard: SampleQueue::new(SAMPLE_RATE as usize / 2),
+            soundboard_mutes_mic: AtomicBool::new(false),
+            soundboard: SoundboardQueue::new(SAMPLE_RATE as usize / 2),
             preview: SampleQueue::new(SAMPLE_RATE as usize / 2),
             recording: SampleQueue::new(SAMPLE_RATE as usize * 2),
             metrics: AudioMetrics::default(),
@@ -1079,6 +1143,32 @@ impl Default for AudioShared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn soundboard_gate_follows_frames_across_short_reads_and_slot_reuse() {
+        let queue = SoundboardQueue::new(3);
+        queue.audio.read.store(usize::MAX - 1, Ordering::Relaxed);
+        queue.audio.write.store(usize::MAX - 1, Ordering::Relaxed);
+        assert_eq!(queue.push_with_mute(&[9.], &[]), 0);
+        assert_eq!(
+            queue.push_with_mute(&[0.1, 0., 0.3, 0.4], &[false, true, true, false]),
+            3
+        );
+        let mut pcm = [9.; 4];
+        let mut mute = [true; 4];
+        assert_eq!(queue.pop_with_mute(&mut pcm[..2], &mut mute[..2]), 2);
+        assert_eq!(pcm[..2], [0.1, 0.]);
+        assert_eq!(mute[..2], [false, true]);
+        assert_eq!(queue.push(&[0.4]), 1);
+        assert_eq!(queue.pop_with_mute(&mut pcm, &mut mute), 2);
+        assert_eq!(pcm, [0.3, 0.4, 0., 0.]);
+        assert_eq!(mute, [true, false, false, false]);
+        queue.push_with_mute(&[1.; 3], &[true; 3]);
+        queue.discard();
+        queue.push(&[0.5; 3]);
+        assert_eq!(queue.pop_with_mute(&mut pcm, &mut mute), 3);
+        assert_eq!(mute, [false; 4]);
+    }
+
     #[test]
     fn legacy_metrics_preserve_health_counters_without_monitor_diagnostics() {
         let legacy = serde_json::json!({

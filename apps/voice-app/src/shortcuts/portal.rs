@@ -7,14 +7,17 @@ use dbus::{
 };
 use std::{
     cell::RefCell,
-    collections::{VecDeque, hash_map::RandomState},
+    collections::{BTreeSet, VecDeque, hash_map::RandomState},
     hash::BuildHasher,
     rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use super::{LABELS, Triggers};
+use super::{Config, ShortcutEvent, Triggers};
 
 const DESKTOP: &str = "org.freedesktop.portal.Desktop";
 const DESKTOP_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -30,13 +33,23 @@ const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_EVENTS: usize = 16;
-const ACTIONS: [&str; LABELS.len()] = ["select-voice", "play-sound", "stop-sounds", "toggle-mute"];
 
 #[derive(Default)]
 struct Pending {
-    events: VecDeque<usize>,
+    events: VecDeque<ShortcutEvent>,
     triggers: Option<Triggers>,
     closed: bool,
+}
+
+impl Pending {
+    fn push(&mut self, event: ShortcutEvent) {
+        if self.events.len() >= MAX_EVENTS {
+            // A discarded key-up must not leave a previously accepted hold renewed.
+            self.events.clear();
+            self.events.push_back(ShortcutEvent::ResetHolds);
+        }
+        self.events.push_back(event);
+    }
 }
 
 pub(super) struct Portal {
@@ -104,6 +117,7 @@ impl Portal {
 
     pub(super) fn bind(
         &mut self,
+        config: Arc<Config>,
         parent_window: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<Triggers> {
@@ -114,7 +128,14 @@ impl Portal {
         );
         let session_token = token();
         let session = self.object_path("session", &session_token)?;
-        self.subscribe(&session)?;
+        let actions = config.actions();
+        let known = Rc::new(
+            actions
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect::<BTreeSet<_>>(),
+        );
+        self.subscribe(&session, known.clone(), config)?;
         self.session = Some(session.clone());
 
         let request_token = token();
@@ -134,13 +155,12 @@ impl Portal {
             "O portal devolveu uma sessão de atalhos inesperada"
         );
 
-        let requests: Vec<_> = ACTIONS
-            .into_iter()
-            .zip(LABELS)
+        let requests: Vec<_> = actions
+            .iter()
             .map(|(id, label)| {
                 (
-                    id,
-                    PropMap::from([("description".into(), property(label.to_owned()))]),
+                    id.as_str(),
+                    PropMap::from([("description".into(), property(label.clone()))]),
                 )
             })
             .collect();
@@ -165,20 +185,20 @@ impl Portal {
             let Some(shortcut) = shortcuts.0.as_static_inner(position) else {
                 break;
             };
-            let index = shortcut
+            let id = shortcut
                 .as_static_inner(0)
                 .and_then(RefArg::as_str)
-                .and_then(action_index);
+                .filter(|id| known.contains(*id));
             let properties = shortcut.as_static_inner(1).and_then(cast::<PropMap>);
-            if let (Some(index), Some(properties)) = (index, properties) {
-                triggers[index] = trigger_description(properties);
+            if let (Some(id), Some(properties)) = (id, properties) {
+                triggers.insert(id.to_owned(), trigger_description(properties));
             }
         }
         self.pending.borrow_mut().events.clear();
         Ok(triggers)
     }
 
-    pub(super) fn poll(&mut self, timeout: Duration) -> Result<Vec<usize>> {
+    pub(super) fn poll(&mut self, timeout: Duration) -> Result<Vec<ShortcutEvent>> {
         ensure!(
             !self.pending.borrow().closed,
             "O portal encerrou a sessão de atalhos"
@@ -204,7 +224,12 @@ impl Portal {
         Path::new(format!("{DESKTOP_PATH}/{kind}/{sender}/{token}")).map_err(anyhow::Error::msg)
     }
 
-    fn subscribe(&self, session: &Path<'static>) -> Result<()> {
+    fn subscribe(
+        &self,
+        session: &Path<'static>,
+        known: Rc<BTreeSet<String>>,
+        config: Arc<Config>,
+    ) -> Result<()> {
         let signal = |interface: &'static str, member: &'static str, path: Path<'static>| {
             MatchRule::new_signal(interface, member)
                 .with_strict_sender(self.owner.clone())
@@ -212,21 +237,35 @@ impl Portal {
         };
         let pending = Rc::clone(&self.pending);
         let handle = session.clone();
+        let known_events = Rc::clone(&known);
         self.connection.add_match(
             signal(SHORTCUTS, "Activated", Path::from(DESKTOP_PATH)),
             move |(path, id, _, _): (Path<'static>, String, u64, PropMap), _, _| {
-                if path == handle
-                    && let Some(index) = action_index(&id)
-                {
-                    let mut pending = pending.borrow_mut();
-                    if pending.events.len() == MAX_EVENTS {
-                        pending.events.pop_front();
-                    }
-                    pending.events.push_back(index);
+                if path == handle && known_events.contains(&id) {
+                    pending.borrow_mut().push(ShortcutEvent::Pressed(id));
                 }
                 true
             },
         )?;
+        {
+            let pending = Rc::clone(&self.pending);
+            let handle = session.clone();
+            let known = Rc::clone(&known);
+            self.connection.add_match(
+                signal(SHORTCUTS, "Deactivated", Path::from(DESKTOP_PATH)),
+                move |(path, id, _, _): (Path<'static>, String, u64, PropMap), _, _| {
+                    if path == handle
+                        && known.contains(&id)
+                        && (id == "play-sound"
+                            || id.starts_with("sound-")
+                            || config.held_target(&id).is_some())
+                    {
+                        pending.borrow_mut().push(ShortcutEvent::Released(id));
+                    }
+                    true
+                },
+            )?;
+        }
         let pending = Rc::clone(&self.pending);
         let handle = session.clone();
         self.connection.add_match(
@@ -235,11 +274,14 @@ impl Portal {
                 if path == handle {
                     let mut triggers = Triggers::default();
                     for (id, properties) in shortcuts {
-                        if let Some(index) = action_index(&id) {
-                            triggers[index] = trigger_description(&properties);
+                        if known.contains(&id) {
+                            triggers.insert(id, trigger_description(&properties));
                         }
                     }
-                    pending.borrow_mut().triggers = Some(triggers);
+                    let mut pending = pending.borrow_mut();
+                    // KDE can reassign a combination while its old key is still down.
+                    pending.push(ShortcutEvent::ResetHolds);
+                    pending.triggers = Some(triggers);
                 }
                 true
             },
@@ -331,18 +373,16 @@ impl Drop for Portal {
     }
 }
 
-fn token() -> String {
+pub(super) fn token() -> String {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let id = RandomState::new().hash_one(SEQUENCE.fetch_add(1, Ordering::Relaxed));
-    format!("voice_app_{id:016x}")
+    static INSTANCE: OnceLock<u64> = OnceLock::new();
+    let instance = INSTANCE.get_or_init(|| RandomState::new().hash_one(std::process::id()));
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("voice_app_{instance:016x}_{sequence:x}")
 }
 
 fn property(value: String) -> Variant<Box<dyn RefArg>> {
     Variant(Box::new(value))
-}
-
-fn action_index(id: &str) -> Option<usize> {
-    ACTIONS.iter().position(|&action| action == id)
 }
 
 fn trigger_description(properties: &PropMap) -> Option<String> {
@@ -351,4 +391,27 @@ fn trigger_description(properties: &PropMap) -> Option<String> {
         .and_then(|property| property.0.as_str())
         .filter(|description| !description.trim().is_empty())
         .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflowing_events_end_prior_holds_before_processing_new_edges() {
+        let mut pending = Pending::default();
+        pending.push(ShortcutEvent::Released("voice-a".into()));
+        for _ in 1..MAX_EVENTS {
+            pending.push(ShortcutEvent::Pressed("select-voice".into()));
+        }
+        pending.push(ShortcutEvent::Pressed("voice-b".into()));
+        assert!(matches!(
+            pending.events.pop_front(),
+            Some(ShortcutEvent::ResetHolds)
+        ));
+        assert!(
+            matches!(pending.events.pop_front(), Some(ShortcutEvent::Pressed(id)) if id == "voice-b")
+        );
+        assert!(pending.events.is_empty());
+    }
 }

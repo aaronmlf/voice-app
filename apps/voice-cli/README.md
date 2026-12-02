@@ -81,6 +81,29 @@ custom voices retain editable images. Save/import preserves existing membership;
 personal. Export omits membership, and import does not adopt membership supplied by the file.
 The engine's `preset_revision` lets the GUI refresh after CLI/MCP catalog changes.
 
+### Soundboard playback
+
+Use `voice-cli clips default` to find a clip ID. Pass that ID in place
+of `CLIP_ID` in these commands.
+
+```sh
+voice-cli ctl '{"op":"set_clip_mute_mic","id":"CLIP_ID","enabled":true}'
+voice-cli ctl '{"op":"set_clip_stop_other_sounds","id":"CLIP_ID","enabled":true}'
+voice-cli ctl '{"op":"toggle_sound_pause","id":"CLIP_ID"}'
+```
+
+The first two commands save independent preferences in the local library.
+The first silences the microphone while the clip plays on the call. The
+second stops other active clips on the call when this clip starts or resumes.
+Headphone previews continue to play. Pass `false` to turn either option off.
+
+Repeated `toggle_sound_pause` calls start, pause and resume the same playback.
+`status.sound_playback` maps each managed clip ID to `playing` or `paused`.
+`stop_pausable_sound` takes the clip ID and clears that playback and its saved
+position. The GUI's KDE shortcut modes use these same engine commands.
+
+### DSP controls
+
 Vocoder controls use the same `configure.settings` as the GUI: `vocoder_mix` (0–1, default 0),
 `vocoder_carrier_hz` (55–440), `vocoder_unvoiced` (0–1), and `vocoder_release_ms` (10–200).
 `effect_mix` and `effect_order` now contain 13 effects. Legacy 11- or 12-effect definitions

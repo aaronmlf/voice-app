@@ -20,6 +20,34 @@ use voice_library::{
 };
 pub mod art;
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum ShortcutKind {
+    Voice,
+    Sound,
+}
+
+#[cfg(target_os = "linux")]
+impl ShortcutKind {
+    fn bindings_mut(self, config: &mut shortcuts::Config) -> &mut BTreeMap<String, String> {
+        match self {
+            Self::Voice => &mut config.voices,
+            Self::Sound => &mut config.sounds,
+        }
+    }
+
+    fn holds_mut(self, config: &mut shortcuts::Config) -> &mut BTreeSet<String> {
+        match self {
+            Self::Voice => &mut config.hold_voices,
+            Self::Sound => &mut config.hold_sounds,
+        }
+    }
+
+    fn remove(self, config: &mut shortcuts::Config, id: &str) -> bool {
+        self.holds_mut(config).remove(id);
+        self.bindings_mut(config).remove(id).is_some()
+    }
+}
+#[cfg(target_os = "linux")]
 mod desktop;
 #[cfg(target_os = "linux")]
 mod shortcuts;
@@ -216,6 +244,9 @@ enum Tag {
     Configure,
     DesktopCapture,
     RemoveClip,
+    ClipOptions,
+    #[cfg(target_os = "linux")]
+    LeavePauseMode,
     PresetImage(u64),
 }
 struct Reply {
@@ -291,6 +322,8 @@ mod clip_list_tests {
             path: PathBuf::new(),
             frames: 48_000,
             duration_seconds: 1.,
+            mute_mic: false,
+            stop_other_sounds: false,
         }
     }
 
@@ -390,6 +423,8 @@ struct App {
     trim_name: String,
     remove_clip_confirmation: Option<(String, String)>,
     remove_clip_pending: Option<String>,
+    #[cfg(target_os = "linux")]
+    leave_pause_pending: Option<(String, String, bool)>,
     started: Instant,
     smoke_seconds: Option<f32>,
     screenshot: Option<PathBuf>,
@@ -436,6 +471,10 @@ impl App {
         let repaint = Arc::new(Mutex::new(Some(cc.egui_ctx.clone())));
         #[cfg(target_os = "linux")]
         let worker_repaint = repaint.clone();
+        #[cfg(target_os = "linux")]
+        let pause_dispatch = Arc::new(shortcuts::PauseDispatch::default());
+        #[cfg(target_os = "linux")]
+        let worker_pause = pause_dispatch.clone();
         #[cfg(not(target_os = "linux"))]
         let ctx = cc.egui_ctx.clone();
         std::thread::spawn(move || {
@@ -460,7 +499,11 @@ impl App {
                         | Command::TrimClip { .. }
                         | Command::RemoveClip { .. }
                 );
-                let value = client::send(&socket, command).map_err(|e| format!("{e:#}"));
+                #[cfg(target_os = "linux")]
+                let value = worker_pause.send(&socket, command, |_| true);
+                #[cfg(not(target_os = "linux"))]
+                let value = client::send(&socket, command);
+                let value = value.map_err(|e| format!("{e:#}"));
                 let preset_image = requested_image.and_then(|id| {
                     let Tag::PresetImage(serial) = tag else {
                         return None;
@@ -495,7 +538,7 @@ impl App {
             }
         });
         #[cfg(target_os = "linux")]
-        let shortcuts = shortcuts::Shortcuts::new(&paths, repaint.clone());
+        let shortcuts = shortcuts::Shortcuts::new(&paths, repaint.clone(), pause_dispatch);
         let mut app = Self {
             _service: service,
             #[cfg(target_os = "linux")]
@@ -557,6 +600,8 @@ impl App {
             trim_name: String::new(),
             remove_clip_confirmation: None,
             remove_clip_pending: None,
+            #[cfg(target_os = "linux")]
+            leave_pause_pending: None,
             started: Instant::now(),
             smoke_seconds,
             screenshot,
@@ -611,6 +656,145 @@ impl App {
         self.preset_images.retain(|image| image.id != id);
         // An older response cannot overwrite a freshly changed image.
         self.pending_preset_images.remove(id);
+    }
+    fn voice_card_menu(&mut self, ui: &mut egui::Ui, preset: &Preset) {
+        #[cfg(target_os = "linux")]
+        {
+            self.shortcut_menu_item(
+                ui,
+                ShortcutKind::Voice,
+                &preset.id,
+                voice_name(&preset.id, &preset.name),
+            );
+            ui.separator();
+        }
+        self.preset_image_menu(ui, &preset.id);
+    }
+    #[cfg(target_os = "linux")]
+    fn shortcut_menu_item(&mut self, ui: &mut egui::Ui, kind: ShortcutKind, id: &str, name: &str) {
+        let saved = self.shortcuts.snapshot();
+        let is_sound = matches!(kind, ShortcutKind::Sound);
+        if is_sound
+            && (self.leave_pause_pending.is_some()
+                || self.remove_clip_pending.as_deref() == Some(id))
+        {
+            ui.label("Alterando o modo de reprodução…");
+            return;
+        }
+        let assigned = match kind {
+            ShortcutKind::Voice => saved.voices.contains_key(id),
+            ShortcutKind::Sound => saved.sounds.contains_key(id),
+        };
+        let toggle_binding = ui
+            .button(if assigned {
+                "Remover atalho individual"
+            } else {
+                "Adicionar atalho individual"
+            })
+            .clicked();
+        let (mut hold, mode_label, hint) = match kind {
+            ShortcutKind::Voice => (
+                saved.hold_voices.contains(id),
+                "Segurar para usar esta voz",
+                "Ao soltar a tecla, a voz anterior volta.",
+            ),
+            ShortcutKind::Sound => (
+                saved.hold_sounds.contains(id),
+                "Segurar para repetir",
+                "Ao soltar a tecla, só a reprodução iniciada por ela para.",
+            ),
+        };
+        let change_mode = ui
+            .checkbox(&mut hold, mode_label)
+            .on_hover_text(hint)
+            .changed();
+        if is_sound {
+            let mut pausable = saved.pause_sounds.contains(id);
+            let change_pause = ui
+                .checkbox(&mut pausable, "Tocar / pausar")
+                .on_hover_text(
+                    "O botão e o atalho alternam entre tocar, pausar e retomar do mesmo ponto.",
+                )
+                .changed();
+            if change_pause || (change_mode && hold && pausable) {
+                ui.close();
+                if change_pause && pausable {
+                    let mut config = (*saved).clone();
+                    config.hold_sounds.remove(id);
+                    config.pause_sounds.insert(id.into());
+                    self.notice = self
+                        .shortcuts
+                        .save(config)
+                        .err()
+                        .map(|e| (format!("{e:#}"), true));
+                } else {
+                    self.shortcuts.pause_dispatch.changing(Some(id.into()));
+                    match self.tx.try_send((
+                        Tag::LeavePauseMode,
+                        Command::StopPausableSound { id: id.into() },
+                    )) {
+                        Ok(()) => {
+                            self.leave_pause_pending =
+                                Some((id.into(), name.into(), change_mode && hold))
+                        }
+                        Err(e) => {
+                            self.shortcuts.pause_dispatch.changing(None);
+                            self.notice = Some((format!("O serviço está ocupado: {e}"), true));
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        if !toggle_binding && !change_mode {
+            return;
+        }
+        ui.close();
+        let mut config = (*saved).clone();
+        let removing = toggle_binding && assigned;
+        if removing {
+            kind.remove(&mut config, id);
+        } else {
+            kind.bindings_mut(&mut config)
+                .insert(id.into(), name.into());
+            if change_mode {
+                let holds = kind.holds_mut(&mut config);
+                if hold {
+                    holds.insert(id.into());
+                } else {
+                    holds.remove(id);
+                }
+            }
+        }
+        self.notice = Some(match self.shortcuts.save(config) {
+            Err(error) => (format!("{error:#}"), true),
+            Ok(()) if removing => (format!("Atalho removido de {name}."), false),
+            Ok(()) if !saved.enabled => (
+                format!(
+                    "Atalho de {name} salvo. Ative os atalhos em Configurações → Atalhos globais."
+                ),
+                false,
+            ),
+            Ok(()) if assigned && change_mode => (
+                match (kind, hold) {
+                    (ShortcutKind::Voice, true) => {
+                        format!("{name} ficará ativa enquanto você segurar a tecla.")
+                    }
+                    (ShortcutKind::Voice, false) => format!("Um toque selecionará {name}."),
+                    (ShortcutKind::Sound, true) => {
+                        format!("{name} vai se repetir enquanto você segurar a tecla.")
+                    }
+                    (ShortcutKind::Sound, false) => format!("Um toque reproduzirá {name} uma vez."),
+                },
+                false,
+            ),
+            Ok(()) => (
+                format!(
+                    "Defina as teclas para {name} no diálogo do KDE ou em Configurações do Sistema → Atalhos → Voice App."
+                ),
+                false,
+            ),
+        });
     }
     fn preset_image_menu(&mut self, ui: &mut egui::Ui, id: &str) {
         let has_override = self
@@ -680,6 +864,11 @@ impl App {
             Tag::DesktopCapture
         } else if removed_clip.is_some() {
             Tag::RemoveClip
+        } else if matches!(
+            &command,
+            Command::SetClipMuteMic { .. } | Command::SetClipStopOtherSounds { .. }
+        ) {
+            Tag::ClipOptions
         } else {
             Tag::Action
         };
@@ -891,6 +1080,12 @@ impl App {
                     if matches!(reply.tag, Tag::RemoveClip) {
                         self.remove_clip_pending = None;
                     }
+                    #[cfg(target_os = "linux")]
+                    if matches!(reply.tag, Tag::LeavePauseMode) {
+                        self.leave_pause_pending = None;
+                        self.shortcuts.pause_dispatch.changing(None);
+                        self.request_status();
+                    }
                     if matches!(reply.tag, Tag::Configure) {
                         self.settings_pending = false;
                         if !self.settings_dirty
@@ -1000,6 +1195,26 @@ impl App {
                         self.soundboard_clips
                             .finish(serde_json::from_value(value).ok());
                     }
+                    Tag::ClipOptions => match serde_json::from_value::<Clip>(value) {
+                        Ok(updated) => {
+                            if let Some(clip) = self
+                                .soundboard_clips
+                                .clips
+                                .iter_mut()
+                                .find(|clip| clip.id == updated.id)
+                            {
+                                *clip = updated;
+                            }
+                            self.notice = None;
+                        }
+                        Err(error) => {
+                            self.notice = Some((
+                                format!("Resposta inválida ao atualizar o som: {error}"),
+                                true,
+                            ));
+                            self.soundboard_clips.needs_refresh = true;
+                        }
+                    },
                     Tag::PresetImage(_) => {}
                     Tag::MonitorGain => {
                         self.monitor_gain_pending = false;
@@ -1015,6 +1230,24 @@ impl App {
                         self.notice = None;
                         self.request_status();
                     }
+                    #[cfg(target_os = "linux")]
+                    Tag::LeavePauseMode => {
+                        if let Some((id, name, hold)) = self.leave_pause_pending.take() {
+                            let mut config = self.shortcuts.config();
+                            config.pause_sounds.remove(&id);
+                            if hold {
+                                config.sounds.insert(id.clone(), name);
+                                config.hold_sounds.insert(id);
+                            }
+                            self.notice = self
+                                .shortcuts
+                                .save(config)
+                                .err()
+                                .map(|e| (format!("{e:#}"), true));
+                        }
+                        self.shortcuts.pause_dispatch.changing(None);
+                        self.request_status();
+                    }
                     Tag::RemoveClip => {
                         let requested = self.remove_clip_pending.take();
                         if value["removed"].as_bool() == Some(true)
@@ -1022,8 +1255,6 @@ impl App {
                             && let Some(id) = requested
                         {
                             self.soundboard_clips.clips.retain(|clip| clip.id != id);
-                            #[cfg(target_os = "linux")]
-                            self.shortcut_clips.clips.retain(|clip| clip.id != id);
                             if self.trim_id.as_deref() == Some(id.as_str()) {
                                 self.trim_id = None;
                                 self.trim_name.clear();
@@ -1031,6 +1262,27 @@ impl App {
                                 self.trim_end = 1.;
                             }
                             self.notice = None;
+                            #[cfg(target_os = "linux")]
+                            {
+                                self.shortcut_clips.clips.retain(|clip| clip.id != id);
+                                let mut config = self.shortcuts.config();
+                                let individual = ShortcutKind::Sound.remove(&mut config, &id);
+                                let pausable = config.pause_sounds.remove(&id);
+                                let general = config.clip_id.as_ref() == Some(&id);
+                                if general {
+                                    config.clip_id = None;
+                                }
+                                if (individual || general || pausable)
+                                    && let Err(error) = self.shortcuts.save(config)
+                                {
+                                    self.notice = Some((
+                                        format!(
+                                            "Som removido. Falha ao atualizar os atalhos: {error:#}"
+                                        ),
+                                        true,
+                                    ));
+                                }
+                            }
                             self.request_status();
                             if reply.refresh_library {
                                 self.refresh_library();
@@ -1268,6 +1520,7 @@ impl App {
                     let mut transform = !self.status["bypass"].as_bool().unwrap_or(false);
                     let mut monitor = self.status["monitor"].as_bool().unwrap_or(false);
                     let muted = self.status["muted"].as_bool().unwrap_or(false);
+                    let muted_by_sound = self.status["soundboard_mutes_mic"].as_bool().unwrap_or(false);
                     if switch(ui, &mut transform, "Modificar voz") {
                         self.action(control(Some(!transform), None, None, None, None));
                     }
@@ -1275,18 +1528,15 @@ impl App {
                         self.action(control(None, None, Some(monitor), None, None));
                     }
                     self.monitor_volume(ui, true);
-                    if icon_button(
-                        ui,
-                        Icon::Mic,
-                        muted,
-                        if muted {
-                            "Ativar microfone"
-                        } else {
-                            "Silenciar microfone"
-                        },
-                    )
-                    .clicked()
-                    {
+                    let mic_action = match (muted, muted_by_sound) {
+                        (false, true) => "Microfone silenciado pelo som. Clique para manter o microfone silenciado depois.",
+                        (true, true) => "Reativar microfone quando o som terminar",
+                        (true, false) => "Ativar microfone",
+                        (false, false) => "Silenciar microfone",
+                    };
+                    let mic_button = icon_button(ui, Icon::Mic, muted || muted_by_sound, mic_action);
+                    mic_button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, mic_action));
+                    if mic_button.clicked() {
                         self.action(Command::ToggleMute);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1610,7 +1860,7 @@ impl App {
                             let response = response
                                 .on_hover_text("Selecionar voz")
                                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            response.context_menu(|ui| self.preset_image_menu(ui, &preset.id));
+                            response.context_menu(|ui| self.voice_card_menu(ui, preset));
                             if response.clicked() {
                                 self.settings_dirty = false;
                                 self.action(Command::SelectPreset {
@@ -1663,9 +1913,12 @@ impl App {
                                     {
                                         self.toggle_favorite(&preset.id);
                                     }
-                                    ui.menu_button("Imagem", |ui| {
-                                        self.preset_image_menu(ui, &preset.id)
-                                    });
+                                    let label = if cfg!(target_os = "linux") {
+                                        "Opções"
+                                    } else {
+                                        "Imagem"
+                                    };
+                                    ui.menu_button(label, |ui| self.voice_card_menu(ui, preset));
                                 },
                             );
                         },
@@ -1730,6 +1983,8 @@ impl App {
             .collect();
         let columns = ((ui.available_width() / 152.).floor() as usize).clamp(2, 6);
         let width = (ui.available_width() - (columns - 1) as f32 * 14.) / columns as f32;
+        #[cfg(target_os = "linux")]
+        let modes = self.shortcuts.snapshot();
         for row in clips.chunks(columns) {
             ui.horizontal_top(|ui| {
                 for clip in row {
@@ -1737,6 +1992,18 @@ impl App {
                         Vec2::new(width, 172.),
                         egui::Layout::top_down(egui::Align::Center),
                         |ui| {
+                            #[cfg(target_os = "linux")]
+                            let pausable = modes.pause_sounds.contains(&clip.id);
+                            #[cfg(not(target_os = "linux"))]
+                            let pausable = false;
+                            let verb = match (
+                                pausable,
+                                self.status["sound_playback"][&clip.id].as_str(),
+                            ) {
+                                (true, Some("playing")) => "Pausar",
+                                (true, Some("paused")) => "Retomar",
+                                _ => "Tocar",
+                            };
                             let (rect, response) = ui.allocate_exact_size(
                                 Vec2::new(width.min(144.), 116.),
                                 egui::Sense::click(),
@@ -1745,12 +2012,29 @@ impl App {
                             ui.painter().rect_filled(
                                 rect,
                                 10.,
-                                if response.hovered() {
+                                if response.hovered() || response.has_focus() {
                                     color
                                 } else {
                                     Color32::from_rgb(31, 44, 49)
                                 },
                             );
+                            if response.has_focus() {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    10.,
+                                    egui::Stroke::new(2., ACCENT),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if pausable {
+                                ui.painter().text(
+                                    rect.left_top() + Vec2::new(8., 7.),
+                                    egui::Align2::LEFT_TOP,
+                                    verb,
+                                    egui::FontId::proportional(13.),
+                                    TEXT,
+                                );
+                            }
                             art::paint_icon(
                                 ui.painter(),
                                 egui::Rect::from_center_size(rect.center(), Vec2::splat(45.)),
@@ -1764,9 +2048,16 @@ impl App {
                                 egui::FontId::proportional(10.),
                                 MUTED,
                             );
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    ui.is_enabled(),
+                                    format!("{verb} {}", clip.name),
+                                )
+                            });
                             if response
                                 .clone()
-                                .on_hover_text("Reproduzir · botão direito para opções")
+                                .on_hover_text(verb)
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
@@ -1854,6 +2145,25 @@ impl App {
         }
     }
     fn clip_menu(&mut self, ui: &mut egui::Ui, clip: &Clip) {
+        let mut stop_others = clip.stop_other_sounds;
+        if ui.checkbox(&mut stop_others, "Parar os outros sons")
+            .on_hover_text("Ao tocar ou retomar este clipe na chamada, os outros clipes em reprodução param. A pré-escuta continua nos fones.")
+            .changed()
+        {
+            self.action(Command::SetClipStopOtherSounds {
+                id: clip.id.clone(),
+                enabled: stop_others,
+            });
+            ui.close();
+        }
+        let mut mute_mic = clip.mute_mic;
+        if ui.checkbox(&mut mute_mic, "Silenciar microfone durante o som")
+            .on_hover_text("Enquanto este som tocar na chamada, só o microfone será silenciado. O mute manual e a pré-escuta continuam independentes.")
+            .changed()
+        {
+            self.action(Command::SetClipMuteMic { id: clip.id.clone(), enabled: mute_mic });
+            ui.close();
+        }
         if ui.button("Pré-escutar nos fones").clicked() {
             self.play(&clip.id, true);
             ui.close();
@@ -1864,6 +2174,16 @@ impl App {
             self.trim_end = clip.duration_seconds;
             self.trim_name = format!("{} — corte", clip.name);
             ui.close();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let board = self.boards.iter().find(|b| b.id == clip.board_id);
+            let label = match board {
+                Some(board) if board.id == "default" => format!("{} · Meu soundboard", clip.name),
+                Some(board) => format!("{} · {}", clip.name, board.name),
+                None => clip.name.clone(),
+            };
+            self.shortcut_menu_item(ui, ShortcutKind::Sound, &clip.id, &label);
         }
         ui.separator();
         if ui
@@ -1920,6 +2240,20 @@ impl App {
         });
     }
     fn play(&mut self, id: &str, preview: bool) {
+        #[cfg(target_os = "linux")]
+        if !preview && self.shortcuts.snapshot().pause_sounds.contains(id) {
+            if self
+                .leave_pause_pending
+                .as_ref()
+                .is_none_or(|(changing, _, _)| changing != id)
+            {
+                self.action(Command::ToggleSoundPause {
+                    id: id.into(),
+                    looped: self.looped,
+                });
+            }
+            return;
+        }
         self.action(Command::Play {
             id: id.into(),
             preview,
@@ -2448,21 +2782,23 @@ impl App {
         card().show(ui, |ui| {
             ui.label(RichText::new("Atalhos globais").size(16.).strong());
             ui.label(
-                RichText::new("Escolha a voz e o som. Defina as teclas no KDE.")
+                RichText::new("Escolha os destinos de “Trocar para a voz escolhida” e “Tocar o som escolhido”.")
                     .size(12.)
                     .color(MUTED),
             );
             ui.add_space(10.);
 
-            let previous = self.shortcuts.config();
-            let mut config = previous.clone();
+            let previous = self.shortcuts.snapshot();
+            let mut voice_id = previous.voice_id.clone();
+            let mut board_id = previous.board_id.clone();
+            let mut clip_id = previous.clip_id.clone();
             let voice = self
                 .presets
                 .iter()
-                .find(|p| Some(&p.id) == config.voice_id.as_ref());
+                .find(|p| Some(&p.id) == voice_id.as_ref());
             let voice_label = voice.map_or_else(
                 || {
-                    if config.voice_id.is_some() {
+                    if voice_id.is_some() {
                         "Voz indisponível"
                     } else {
                         "Escolher voz"
@@ -2474,10 +2810,10 @@ impl App {
                 .width(200.)
                 .selected_text(voice_label)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut config.voice_id, None, "Escolher voz");
+                    ui.selectable_value(&mut voice_id, None, "Escolher voz");
                     for preset in &self.presets {
                         ui.selectable_value(
-                            &mut config.voice_id,
+                            &mut voice_id,
                             Some(preset.id.clone()),
                             voice_name(&preset.id, &preset.name),
                         );
@@ -2487,7 +2823,7 @@ impl App {
             let board_label = self
                 .boards
                 .iter()
-                .find(|b| b.id == config.board_id)
+                .find(|b| b.id == board_id)
                 .map_or("Escolher painel", |b| b.name.as_str());
             ui.horizontal_wrapped(|ui| {
                 egui::ComboBox::from_id_salt("global-shortcut-board")
@@ -2496,30 +2832,30 @@ impl App {
                     .show_ui(ui, |ui| {
                         for board in &self.boards {
                             ui.selectable_value(
-                                &mut config.board_id,
+                                &mut board_id,
                                 board.id.clone(),
                                 &board.name,
                             );
                         }
                     });
-                if config.board_id != previous.board_id {
-                    config.clip_id = None;
+                if board_id != previous.board_id {
+                    clip_id = None;
                 }
                 let clips = self
                     .shortcut_clips
                     .clips
                     .iter()
-                    .filter(|c| c.board_id == config.board_id);
+                    .filter(|c| c.board_id == board_id);
                 let clip = clips
                     .clone()
-                    .find(|c| Some(&c.id) == config.clip_id.as_ref());
+                    .find(|c| Some(&c.id) == clip_id.as_ref());
                 let clip_label = clip.map_or_else(
                     || {
                         if self.shortcut_clips.loading()
-                            && config.board_id == self.shortcut_clips.board_id
+                            && board_id == self.shortcut_clips.board_id
                         {
                             "Carregando sons…"
-                        } else if config.clip_id.is_some() {
+                        } else if clip_id.is_some() {
                             "Som indisponível"
                         } else if clips.clone().next().is_none() {
                             "Painel sem sons"
@@ -2533,19 +2869,22 @@ impl App {
                     .width(166.)
                     .selected_text(clip_label)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut config.clip_id, None, "Escolher som");
+                        ui.selectable_value(&mut clip_id, None, "Escolher som");
                         for clip in clips {
                             ui.selectable_value(
-                                &mut config.clip_id,
+                                &mut clip_id,
                                 Some(clip.id.clone()),
                                 &clip.name,
                             );
                         }
                     });
             });
-            if config != previous {
-                let board_changed = config.board_id != previous.board_id;
-                let board_id = config.board_id.clone();
+            let board_changed = board_id != previous.board_id;
+            if board_changed || voice_id != previous.voice_id || clip_id != previous.clip_id {
+                let mut config = (*previous).clone();
+                config.voice_id = voice_id;
+                config.board_id = board_id.clone();
+                config.clip_id = clip_id;
                 match self.shortcuts.save(config) {
                     Ok(()) if board_changed => {
                         self.shortcut_clips.select_board(board_id);
@@ -2559,7 +2898,7 @@ impl App {
             ui.add_space(10.);
             let (state, action_error) = self.shortcuts.status();
             let mut result = Ok(());
-            match state {
+            match &state {
                 State::Disabled => {
                     if ui.button("Ativar atalhos").clicked() {
                         result = self.shortcuts.enable();
@@ -2570,15 +2909,15 @@ impl App {
                 }
                 State::Active(triggers) => {
                     egui::Grid::new("global-shortcut-keys").show(ui, |ui| {
-                        for (label, trigger) in shortcuts::LABELS.into_iter().zip(triggers) {
+                        for (id, label) in shortcuts::ACTIONS.into_iter().zip(shortcuts::LABELS) {
                             ui.label(label);
-                            ui.label(trigger.as_deref().unwrap_or("Sem combinação"));
+                            ui.label(triggers.get(id).and_then(Option::as_deref).unwrap_or("Sem combinação"));
                             ui.end_row();
                         }
                     });
                     ui.label(
                         RichText::new(
-                            "Para alterar as teclas, abra Configurações do Sistema → Atalhos.",
+                            "Para escolher as teclas, abra Configurações do Sistema → Atalhos → Voice App no KDE.",
                         )
                         .size(12.)
                         .color(MUTED),
@@ -2591,8 +2930,17 @@ impl App {
                     }
                 }
             }
-            if self.shortcuts.config().enabled && ui.button("Desativar atalhos").clicked() {
+            if previous.enabled && ui.button("Desativar atalhos").clicked() {
                 result = self.shortcuts.disable();
+            }
+
+            ui.add_space(12.);
+            ui.label(RichText::new("Atalhos individuais").strong());
+            ui.label(RichText::new("Na voz, abra Opções. No som, abra ⋮. Escolha “Adicionar atalho individual”.").size(12.).color(MUTED));
+            if let Some((kind, id)) = individual_shortcut_list(ui, &previous, &state) {
+                let mut config = self.shortcuts.config();
+                kind.remove(&mut config, &id);
+                result = self.shortcuts.save(config);
             }
             if let Err(error) = result {
                 self.notice = Some((format!("{error:#}"), true));
@@ -3028,6 +3376,80 @@ fn virtual_output_selection_label(
             format!("{} · {}", target.render_description, provider)
         })
         .unwrap_or_else(|| format!("Indisponível · {selected}"))
+}
+
+#[cfg(target_os = "linux")]
+fn individual_shortcut_list(
+    ui: &mut egui::Ui,
+    config: &shortcuts::Config,
+    state: &shortcuts::State,
+) -> Option<(ShortcutKind, String)> {
+    let count = config.voices.len() + config.sounds.len();
+    if count == 0 {
+        return None;
+    }
+    let mut removed = None;
+    let row_height = ui.spacing().interact_size.y;
+    egui::ScrollArea::vertical()
+        .id_salt("individual-shortcuts")
+        .max_height(230.)
+        .auto_shrink([false, true])
+        .show_rows(ui, row_height, count, |ui, range| {
+            let voices = config
+                .voices
+                .iter()
+                .map(|(id, name)| (ShortcutKind::Voice, id, name));
+            let sounds = config
+                .sounds
+                .iter()
+                .map(|(id, name)| (ShortcutKind::Sound, id, name));
+            for (kind, id, name) in voices.chain(sounds).skip(range.start).take(range.len()) {
+                let (category, prefix) = match kind {
+                    ShortcutKind::Voice if config.hold_voices.contains(id) => {
+                        ("Voz ao segurar", "voice")
+                    }
+                    ShortcutKind::Voice => ("Voz", "voice"),
+                    ShortcutKind::Sound if config.hold_sounds.contains(id) => {
+                        ("Som ao segurar", "sound")
+                    }
+                    ShortcutKind::Sound if config.pause_sounds.contains(id) => {
+                        ("Som com pausa", "sound")
+                    }
+                    ShortcutKind::Sound => ("Som", "sound"),
+                };
+                ui.push_id((prefix, id), |ui| {
+                    ui.horizontal(|ui| {
+                        let width = (ui.available_width() - 80.).max(60.);
+                        ui.add_sized(
+                            [width * 0.58, row_height],
+                            egui::Label::new(format!("{category} · {name}")).truncate(),
+                        )
+                        .on_hover_text(name);
+                        let trigger = match state {
+                            shortcuts::State::Active(triggers) => triggers
+                                .get(&format!("{prefix}-{id}"))
+                                .and_then(Option::as_deref)
+                                .unwrap_or("Sem combinação"),
+                            shortcuts::State::Connecting => "Aguardando o KDE",
+                            shortcuts::State::Disabled | shortcuts::State::Failed(_) => "Inativo",
+                        };
+                        ui.add_sized(
+                            [width * 0.42, row_height],
+                            egui::Label::new(trigger).truncate(),
+                        )
+                        .on_hover_text(trigger);
+                        if ui
+                            .small_button("Remover")
+                            .on_hover_text(format!("Remover o atalho de {name}"))
+                            .clicked()
+                        {
+                            removed = Some((kind, id.clone()));
+                        }
+                    });
+                });
+            }
+        });
+    removed
 }
 
 fn device_selection_label(
